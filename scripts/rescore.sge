@@ -1,0 +1,19 @@
+#!/bin/bash
+# One fresh-fold CVIC fit on SGE (fold = SGE_TASK_ID - 1). Submitted by scripts/rescore_cvic.py --scheduler sge.
+#$ -S /bin/bash
+#$ -q compute.q
+#$ -l h_vmem=6G
+#$ -l h_rt=12:00:00
+#$ -j y
+#$ -m n
+
+set -eo pipefail
+FOLD=$(( ${SGE_TASK_ID:-1} - 1 ))
+source /usr/local/bin/.anaconda3-bashrc
+conda activate "${COMIND_ENV:-comind}"
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONUNBUFFERED=1
+export PYTHONPATH="${COMIND_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+export XLA_FLAGS="${XLA_FLAGS:-} --xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
+export JAX_PLATFORMS=cpu
+echo "JOB_ID=${JOB_ID:-} EXP_DIR=${EXP_DIR} ARM=${ARM} NSUB=${NSUB} FOLD=${FOLD} host=$(hostname)"
+python "${COMIND_ROOT}/scripts/rescore_cvic.py" "${EXP_DIR}" --arm "${ARM}" --n-subtypes "${NSUB}" --fold "${FOLD}"

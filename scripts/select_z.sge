@@ -1,0 +1,26 @@
+#!/bin/bash
+# select_z.py for one experiment as an SGE job (hold it on the rescore jobs with -hold_jid).
+# -v EXP_DIR=...,COMIND_ROOT=...[,COMIND_DATA=...][,COMIND_ENV=...][,ARMS="W0 W50"][,SNAPSHOT=100trials]
+# SNAPSHOT=<tag> copies each arm's z_selection.json and k*/rescore/ to *_<tag> so a later extension
+# (more trials, a new rescore) does not overwrite them.
+#$ -S /bin/bash
+#$ -q compute.q
+#$ -l h_vmem=6G
+#$ -l h_rt=2:00:00
+#$ -j y
+#$ -m n
+
+set -eo pipefail
+source /usr/local/bin/.anaconda3-bashrc
+conda activate "${COMIND_ENV:-comind}"
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONUNBUFFERED=1 JAX_PLATFORMS=cpu
+export PYTHONPATH="${COMIND_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+for ARM in ${ARMS:-W0 W50}; do
+    python "${COMIND_ROOT}/scripts/select_z.py" "${EXP_DIR}" --arms "${ARM}"
+    if [ -n "${SNAPSHOT:-}" ]; then
+        cp "${EXP_DIR}/${ARM}/z_selection.json" "${EXP_DIR}/${ARM}/z_selection_${SNAPSHOT}.json"
+        for K in "${EXP_DIR}/${ARM}"/k*/; do
+            [ -d "${K}rescore" ] && rm -rf "${K}rescore_${SNAPSHOT}" && cp -r "${K}rescore" "${K}rescore_${SNAPSHOT}"
+        done
+    fi
+done

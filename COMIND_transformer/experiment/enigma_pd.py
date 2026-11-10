@@ -1,0 +1,420 @@
+"""
+ENIGMA-PD loader (z-score input), multi-site: PPMI, Singapore, Stanford, Oxford.
+
+The data logic is ported from ``prepare_data_comind.py`` (our copy of Emile
+Dangremont's ``prepare_data.py`` for DPMoSt, ``analysis_all/prepare_data.py``),
+mask mode only:
+
+- Each site is ``<data_dir>/analysis_<site>/data_<site>_pd.csv``.
+- ``|z| > 5`` imaging cells and out-of-range clinical cells become NaN; the
+  visit stays. Rows drop only when every biomarker is missing.
+- QC: ``fail == True`` rows dropped, duplicate (subject, time) rows dropped.
+- Clinical stays on the MRI row when ``|timedif_clinical| <= 3`` months;
+  otherwise it becomes its own clinical-only visit at MRI time + timedif / 12.
+- Signs: every biomarker is multiplied by -1 except names containing
+  ``Ventricle``, ``TD`` or ``PIGD``, so cortical / subcortical z are atrophy
+  positive, ventricles enlargement positive, MoCA arrives as -MoCA and TD / PIGD
+  means are unchanged. Everything is "worse = positive"; do not call
+  ``data.mask_and_flip`` on top of this.
+
+Differences from ``prepare_data`` (this run breaks away from the DPMoSt split):
+
+- **Split.** ``split="nsd"`` (default): the validation pool is every PPMI
+  subject with an NSD label at their last labelled visit, ``Not NSD`` included
+  (stratum 0; 2a / 2b -> 2). The pool is split 50 / 50 stratified on that stage
+  (``split_seed``); strata with fewer than 2 subjects go to train. PPMI subjects
+  with no NSD label and every other site are train. ``split="site"``: every
+  subject of ``val_sites`` (default PPMI) is val, every other site is train.
+- PPMI's genetic ``subgroup`` (Sporadic PD / GBA / LRRK2 / PRKN) is carried as
+  metadata ``GENETIC`` (missing at the other sites); never a model input.
+- ``time`` is years since each subject's first visit (clinical-only visits can
+  precede the first MRI, and Oxford times can be negative).
+- No lobe averaging, no crossval split, no drop mode.
+
+What the loader adds (as in ``ppmi.py``): string IDs (site-prefixed only if
+they collide across sites), clinical z-scores against the training subjects'
+first visits, ventricles kept as disconnected nodes in K, and a seeded random
+beta start, uniform(0, t_max / 2), on the training subjects.
+"""
+from __future__ import annotations
+
+import os
+from collections import Counter
+from typing import Any, Dict, List, Optional, Sequence
+
+import numpy as np
+import pandas as pd
+from scipy.stats import spearmanr
+from sklearn.model_selection import train_test_split
+
+from ..preprocessing import build_connectome, parse_data
+from .adni import _cramers_v
+from .data import Z_OUTLIER_SD, Dataset, biomarker_groups, clinical_to_z
+
+ID_COL, TIME_COL = "subj_id", "time"
+SUFFIX = "_Z_predict"
+SITES = ("ppmi", "singapore", "stanford", "oxford")
+NSD_SITE = "ppmi"
+CLINICAL_TIMEDIF_MONTHS = 3.0
+CLINICAL_RANGES = {"MoCA": (0.0, 30.0), "TD_mean": (0.0, 4.0), "PIGD_mean": (0.0, 4.0)}
+CLINICAL_COLS = ["MoCA", "TD_mean", "PIGD_mean"]
+RAW_COLS = [f"{c}__raw" for c in CLINICAL_COLS]
+CLINICAL_Z = {"MoCA": ("MoCA__raw", -1.0), "TD_mean": ("TD_mean__raw", 1.0),
+              "PIGD_mean": ("PIGD_mean__raw", 1.0)}
+METADATA_COLS = ["SITE", "Sex", "Age", "NSD_STAGE", "HY", "Classification", "UPDRSIII", "GENETIC"] + RAW_COLS
+BASE_COLS = ["participant_id", "session_id", "time", "timedif_clinical", "fail",
+             "Sex", "Age", "NSD_STAGE", "HY", "Classification", "UPDRSIII", "GENETIC"]
+OPTIONAL_COLS = ("NSD_STAGE", "GENETIC")   # PPMI only
+GENETIC_SRC = "subgroup"
+
+CORTICAL = ["superiorfrontal", "rostralmiddlefrontal", "caudalmiddlefrontal", "parsopercularis",
+            "parstriangularis", "parsorbitalis", "lateralorbitofrontal", "medialorbitofrontal",
+            "precentral", "paracentral", "frontalpole", "superiorparietal", "inferiorparietal",
+            "supramarginal", "postcentral", "precuneus", "superiortemporal", "middletemporal",
+            "inferiortemporal", "bankssts", "fusiform", "transversetemporal", "entorhinal",
+            "temporalpole", "parahippocampal", "lateraloccipital", "lingual", "cuneus",
+            "pericalcarine", "rostralanteriorcingulate", "caudalanteriorcingulate",
+            "posteriorcingulate", "isthmuscingulate", "insula"]
+SUBCORTICAL = ["Putamen", "Amygdala", "Caudate", "Pallidum", "Hippocampus", "Accumbens-area",
+               "Thalamus-Proper"]
+CONNECTED_IMAGING = ([f"{s}_{r}{SUFFIX}" for s in ("L", "R") for r in CORTICAL]
+                     + [f"{s}-{r}{SUFFIX}" for r in SUBCORTICAL for s in ("Left", "Right")])
+VENTRICLES = [f"{s}-Lateral-Ventricle{SUFFIX}" for s in ("Left", "Right")]
+IMAGING = CONNECTED_IMAGING + VENTRICLES
+X_COLS = IMAGING + CLINICAL_COLS
+
+
+# ---------------------------------------------------------------- prepare_data port
+def parse_nsd_stage(val) -> Optional[int]:
+    """NSD stratum: 0 = Not NSD, 1a / 1b -> 1, 2a / 2b -> 2, integers as they are; None = missing."""
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return None
+    s = str(val).strip().lower()
+    if s in ("nan", "", "none"):
+        return None
+    if s == "not nsd":
+        return 0
+    if s in ("1a", "1b"):
+        return 1
+    if s in ("2a", "2b"):
+        return 2
+    try:
+        n = int(float(s))
+    except ValueError:
+        return None
+    return n if n >= 0 else None
+
+
+def select_state(d: pd.DataFrame, state: str) -> pd.DataFrame:
+    """MDS-UPDRS-III derived columns for "ON", "OFF" or "either" (OFF, else ON)."""
+    d = d.copy()
+    for col in ("PIGD_mean", "TD_mean", "Classification", "UPDRSIII"):
+        on, off = d.get(f"{col}_ON"), d.get(f"{col}_OFF")
+        if state == "ON":
+            d[col] = on if on is not None else np.nan
+        elif state == "OFF":
+            d[col] = off if off is not None else np.nan
+        elif state == "either":
+            if col not in d.columns:
+                d[col] = off.fillna(on) if off is not None and on is not None else (off if off is not None else on)
+        else:
+            raise ValueError(f"state must be ON, OFF or either, got {state!r}")
+    return d
+
+
+def mask_outliers(d: pd.DataFrame) -> tuple:
+    """|z| > 5 imaging and out-of-range clinical cells -> NaN. Returns (df, n_img, n_clin)."""
+    d = d.copy()
+    img = d[IMAGING].apply(pd.to_numeric, errors="coerce")
+    bad = img.abs() > Z_OUTLIER_SD
+    d[IMAGING] = img.mask(bad)
+    n_clin = 0
+    for col, (lo, hi) in CLINICAL_RANGES.items():
+        v = pd.to_numeric(d[col], errors="coerce")
+        b = (v < lo) | (v > hi)
+        n_clin += int(b.sum())
+        d[col] = v.mask(b)
+    return d, int(bad.to_numpy().sum()), n_clin
+
+
+def coalesce_same_time(df: pd.DataFrame) -> pd.DataFrame:
+    """Merge rows that share (subject, time), keeping the first non-null value per column."""
+    keys = [ID_COL, TIME_COL]
+    if not df.duplicated(subset=keys).any():
+        return df
+    df = df.sort_values(keys, kind="mergesort")
+    return df.groupby(keys, as_index=False, sort=False).first()
+
+
+def emit_unpaired_clinical(df: pd.DataFrame, thresh_months: float = CLINICAL_TIMEDIF_MONTHS) -> tuple:
+    """Clinical farther than ``thresh_months`` from its MRI becomes a clinical-only visit."""
+    df = df.copy()
+    timedif = df["timedif_clinical"].to_numpy(dtype=float)
+    far = np.isfinite(timedif) & (np.abs(timedif) > thresh_months)
+    split = far & df[CLINICAL_COLS].notna().any(axis=1).to_numpy()
+    clin = df.loc[split].copy()
+    clin[TIME_COL] = clin[TIME_COL].to_numpy(dtype=float) + clin["timedif_clinical"].to_numpy(dtype=float) / 12.0
+    clin["timedif_clinical"] = 0.0
+    clin[IMAGING] = np.nan
+    clin["session_id"] = clin["session_id"].astype(str) + "_clin"
+    df.loc[far, CLINICAL_COLS] = np.nan
+    out = coalesce_same_time(pd.concat([df, clin], ignore_index=True)) if len(clin) else df
+    return out.reset_index(drop=True), int(far.sum()), int(len(clin))
+
+
+def _read_csv(path: str, site: str, state: str) -> tuple:
+    """One DPMoSt site CSV: state columns, GENETIC, outlier masking. Returns (df, n_img, n_clin)."""
+    d = select_state(pd.read_csv(path, low_memory=False), state).assign(SITE=site)
+    if GENETIC_SRC in d.columns:
+        d["GENETIC"] = d[GENETIC_SRC]
+    missing = [c for c in BASE_COLS + X_COLS if c not in d.columns and c not in OPTIONAL_COLS]
+    if missing:
+        raise ValueError(f"{path}: missing columns {missing[:10]}")
+    d["participant_id"] = d["participant_id"].astype(str).str.strip()
+    d["session_id"] = d["session_id"].astype(str)
+    d, n_img, n_clin = mask_outliers(d)
+    return d.reindex(columns=["SITE"] + BASE_COLS + X_COLS), n_img, n_clin
+
+
+def _clean_visits(df: pd.DataFrame, meta: Dict[str, Any]) -> pd.DataFrame:
+    """QC, years, dedup, clinical-only visits and sign flip (worse = positive)."""
+    n0 = len(df)
+    df = df[df["fail"] == False].copy()  # noqa: E712  (same test as prepare_data)
+    df[TIME_COL] = pd.to_numeric(df[TIME_COL], errors="coerce").astype(float) / 12.0
+    df["timedif_clinical"] = pd.to_numeric(df["timedif_clinical"], errors="coerce").astype(float)
+    df = df.drop_duplicates(subset=[ID_COL, TIME_COL]).dropna(subset=[ID_COL, TIME_COL])
+    df = df.dropna(subset=X_COLS, how="all").reset_index(drop=True)
+    meta["n_rows_dropped_qc_dup_empty"] = int(n0 - len(df))
+
+    df, n_far, n_clin_only = emit_unpaired_clinical(df)
+    df = df.dropna(subset=X_COLS, how="all").reset_index(drop=True)
+    meta["n_mri_visits_unpaired_from_clinical"] = n_far
+    meta["n_clinical_only_visits_added"] = n_clin_only
+
+    flip = [b for b in X_COLS if not any(x in b for x in ("Ventricle", "TD", "PIGD"))]
+    df[flip] = -df[flip].astype(float)
+    return df
+
+
+def read_sites(data_dir: str, sites: Sequence[str], state: str) -> tuple:
+    """Concatenated, masked, paired, sign-flipped visits of all sites, plus aggregate meta."""
+    meta: Dict[str, Any] = {"sites": list(sites), "state": state, "n_imaging_cells_masked": 0,
+                            "n_clinical_cells_masked": 0, "raw_rows": {}}
+    frames = []
+    for site in sites:
+        path = os.path.join(data_dir, f"analysis_{site}", f"data_{site}_pd.csv")
+        d, n_img, n_clin = _read_csv(path, site, state)
+        meta["n_imaging_cells_masked"] += n_img
+        meta["n_clinical_cells_masked"] += n_clin
+        meta["raw_rows"][site] = int(len(d))
+        frames.append(d)
+    df = pd.concat(frames, ignore_index=True).rename(columns={"participant_id": ID_COL})
+
+    # Site-prefix the IDs only if the same ID appears at two sites.
+    owners = df.groupby(ID_COL)["SITE"].nunique()
+    meta["ids_site_prefixed"] = bool((owners > 1).any())
+    if meta["ids_site_prefixed"]:
+        df[ID_COL] = df["SITE"] + ":" + df[ID_COL]
+    return _clean_visits(df, meta), meta
+
+
+def nsd_split(df: pd.DataFrame, seed: int) -> tuple:
+    """Val = a stage-stratified half of the PPMI subjects with any NSD label; the rest train."""
+    ids = df[ID_COL].unique()
+    ppmi = df[df["SITE"] == NSD_SITE].sort_values(TIME_COL)
+    stage = {pid: parse_nsd_stage(v) for pid, v in
+             ppmi.dropna(subset=["NSD_STAGE"]).groupby(ID_COL)["NSD_STAGE"].last().items()}
+    stage = {pid: s for pid, s in stage.items() if s is not None}
+    counts = Counter(stage.values())
+    pool = sorted(pid for pid, s in stage.items() if counts[s] >= 2)
+    if len(pool) < 2:
+        raise ValueError("fewer than 2 PPMI subjects with an NSD label: no validation set")
+    _, val = train_test_split(pool, test_size=0.5, stratify=[stage[p] for p in pool], random_state=seed)
+    val_set = set(val)
+    train_ids = sorted(str(i) for i in ids if i not in val_set)
+    val_ids = sorted(str(i) for i in val_set)
+    by_stage = {str(s): {"total": n, "val": sum(1 for p in val_set if stage[p] == s)}
+                for s, n in sorted(counts.items())}
+    info = {"nsd_strata (0 = Not NSD)": by_stage,
+            "n_ppmi_no_nsd_label": int(ppmi[ID_COL].nunique() - len(stage)),
+            "nsd_strata_folded_into_train": sorted(int(s) for s, n in counts.items() if n < 2)}
+    return train_ids, val_ids, info
+
+
+def site_split(df: pd.DataFrame, val_sites: Sequence[str]) -> tuple:
+    """Val = every subject of ``val_sites``; train = every other site."""
+    val_sites = [str(v) for v in val_sites]
+    unknown = sorted(set(val_sites) - set(df["SITE"]))
+    if unknown:
+        raise ValueError(f"val_sites {unknown} not among the loaded sites")
+    is_val = df.groupby(ID_COL)["SITE"].first().isin(val_sites)
+    train_ids = sorted(str(i) for i in is_val.index[~is_val])
+    val_ids = sorted(str(i) for i in is_val.index[is_val])
+    if not train_ids or not val_ids:
+        raise ValueError("site split leaves train or val empty")
+    return train_ids, val_ids, {"split": "site", "val_sites": val_sites}
+
+
+# ---------------------------------------------------------------- loader
+def load(data_csv: str, connectome: str, *, t_max: float = 40.0, seed: int = 75,
+         sites: Sequence[str] = SITES, state: str = "either", split_seed: int = 75,
+         missing: str = "mask", split: str = "nsd", val_sites: Sequence[str] = (NSD_SITE,)) -> Dataset:
+    """``data_csv`` is the DPMoSt base directory holding the ``analysis_<site>/`` folders."""
+    if missing != "mask":
+        raise ValueError("enigma_pd supports missing='mask' only")
+    if not os.path.isdir(data_csv):
+        raise ValueError(f"enigma_pd: data_csv must be the DPMoSt base directory, got {data_csv!r}")
+    k_labels = list(pd.read_csv(connectome, index_col=0).index)
+    if sorted(k_labels) != sorted(CONNECTED_IMAGING):
+        raise ValueError(f"connectome labels must be the {len(CONNECTED_IMAGING)} ENIGMA *{SUFFIX} regions")
+
+    df, meta = read_sites(data_csv, sites, state)
+    df[TIME_COL] = df[TIME_COL] - df.groupby(ID_COL)[TIME_COL].transform("min")
+    df = df.sort_values([ID_COL, TIME_COL]).reset_index(drop=True)
+    df["MoCA__raw"] = -df["MoCA"]
+    df["TD_mean__raw"] = df["TD_mean"]
+    df["PIGD_mean__raw"] = df["PIGD_mean"]
+
+    if split == "nsd":
+        train_ids, val_ids, split_info = nsd_split(df, split_seed)
+        split_info["split"] = "nsd"
+    elif split == "site":
+        train_ids, val_ids, split_info = site_split(df, val_sites)
+    else:
+        raise ValueError(f"split must be 'nsd' or 'site', got {split!r}")
+    df, z_info = clinical_to_z(df, ID_COL, TIME_COL, CLINICAL_Z, train_ids)
+
+    patients = parse_data(df, subj_id_col=ID_COL, time_col=TIME_COL, X_cols=X_COLS,
+                          clinical_cols=[], metadata_cols=METADATA_COLS)
+    by_id = {str(p["id"]): p for p in patients}
+    x_train = [by_id[i] for i in train_ids]
+
+    # Random beta start, as the October ENIGMA-PD driver: on this cohort the MixedLM start
+    # (severity slope ~0.02 SD / year) spread betas over +-60 years and put 85% at t_max.
+    rng = np.random.default_rng(seed)
+    for p in x_train:
+        p["initial_beta"] = float(rng.uniform(0.0, t_max / 2.0))
+
+    K, disconnected = build_connectome(connectome, X_COLS, pad_missing=True)
+    if sorted(disconnected) != sorted(VENTRICLES + CLINICAL_COLS):
+        raise ValueError(f"unexpected disconnected nodes: {disconnected}")
+
+    info = _summary(df, train_ids, val_ids)
+    info.update(split_info, prepare=meta, clinical_z=z_info,
+                beta_init=f"random uniform(0, {t_max / 2:g}), seed {seed}")
+    return Dataset(x_train=x_train, x_val=[by_id[i] for i in val_ids], K=K, x_cols=list(X_COLS),
+                   groups=biomarker_groups(X_COLS, CLINICAL_COLS), info=info)
+
+
+def load_extra(csv_path: str, label: str, clinical_z: Dict[str, Any], *, state: str = "either") -> tuple:
+    """Patients from another DPMoSt-format CSV (e.g. PPMI prodromal) for ``est.transform``.
+
+    Same cleaning as ``load`` (masking, QC, clinical-only visits, sign flip, time from the
+    first visit). Clinical z uses the fitted dataset's reference ``clinical_z`` (its
+    ``data.info["clinical_z"]``: per score sign, mean, sd), so the scale matches training.
+    ``SITE`` is ``label``. Returns (patients, aggregate info).
+    """
+    meta: Dict[str, Any] = {"file": os.path.basename(csv_path), "state": state}
+    d, meta["n_imaging_cells_masked"], meta["n_clinical_cells_masked"] = _read_csv(csv_path, label, state)
+    meta["raw_rows"] = int(len(d))
+    df = _clean_visits(d.rename(columns={"participant_id": ID_COL}), meta)
+    df[TIME_COL] = df[TIME_COL] - df.groupby(ID_COL)[TIME_COL].transform("min")
+    df = df.sort_values([ID_COL, TIME_COL]).reset_index(drop=True)
+    df["MoCA__raw"] = -df["MoCA"]
+    df["TD_mean__raw"] = df["TD_mean"]
+    df["PIGD_mean__raw"] = df["PIGD_mean"]
+    for col, (raw_col, _) in CLINICAL_Z.items():
+        ref = clinical_z[col]
+        df[col] = (ref["sign"] * pd.to_numeric(df[raw_col], errors="coerce") - ref["mean"]) / ref["sd"]
+    patients = parse_data(df, subj_id_col=ID_COL, time_col=TIME_COL, X_cols=X_COLS,
+                          clinical_cols=[], metadata_cols=METADATA_COLS)
+    meta.update(n_subjects=len(patients), n_visits=int(len(df)))
+    return patients, meta
+
+
+def _summary(df: pd.DataFrame, train_ids: List[str], val_ids: List[str]) -> Dict[str, Any]:
+    """Aggregate counts only (no subject IDs): safe for manifests."""
+    split = np.where(df[ID_COL].isin(set(val_ids)), "val", "train")
+    has_img = df[IMAGING].notna().any(axis=1).to_numpy()
+    has_clin = df[CLINICAL_COLS].notna().any(axis=1).to_numpy()
+    kind = np.select([has_img & has_clin, has_img], ["paired", "imaging_only"], "clinical_only")
+    subj = df.assign(_split=split).groupby(ID_COL).first()
+    out: Dict[str, Any] = {"n_train": len(train_ids), "n_val": len(val_ids)}
+    out["subjects_by_site"] = {f"{site}/{sp}": int(n) for (site, sp), n in
+                               subj.groupby(["SITE", "_split"]).size().items()}
+    out["visits"] = {f"{sp}/{k}": int(n) for (sp, k), n in
+                     pd.Series(kind).groupby([split, kind]).size().items()}
+    out["frac_missing"] = {"imaging": float(df[IMAGING].isna().to_numpy().mean()),
+                           "clinical": float(df[CLINICAL_COLS].isna().to_numpy().mean())}
+    nvis = df.groupby(ID_COL).size()
+    out["visits_per_subject"] = {"train_mean": float(nvis[nvis.index.isin(set(train_ids))].mean()),
+                                 "val_mean": float(nvis[nvis.index.isin(set(val_ids))].mean())}
+    out["followup_years_max"] = float(df[TIME_COL].max())
+    out["input_range"] = {"imaging": [float(np.nanmin(df[IMAGING])), float(np.nanmax(df[IMAGING]))],
+                          **{c: [float(np.nanmin(df[c])), float(np.nanmax(df[c]))] for c in CLINICAL_COLS}}
+    return out
+
+
+# ---------------------------------------------------------------- external checks
+def _visit(p: Dict[str, Any], key: str, idx: int):
+    arr = np.atleast_1d(np.asarray(p.get(key, []), dtype=object))
+    return arr[idx] if len(arr) > idx else None
+
+
+def hy_stage(v) -> Optional[float]:
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if np.isfinite(x) and int(round(x)) != 0 else None
+
+
+def staging_spearman(patients, betas, split: str) -> Dict[str, float]:
+    """Spearman of disease time with NSD stage (PPMI only, Not NSD = 0) and H&Y.
+
+    train: beta + last dt vs the stage at the last visit; val: the first visit.
+    """
+    pairs = {"nsd": ([], []), "hy": ([], [])}
+    for p, b in zip(patients, np.asarray(betas, float)):
+        dts = np.asarray(p["dt"], dtype=float)
+        idx = int(np.argmax(dts)) if split == "train" else int(np.argmin(dts))
+        for name, parse, key in (("nsd", parse_nsd_stage, "NSD_STAGE"), ("hy", hy_stage, "HY")):
+            y = parse(_visit(p, key, idx))
+            if y is not None and np.isfinite(b):
+                pairs[name][0].append(dts[idx] + b)
+                pairs[name][1].append(y)
+    out = {}
+    for name, (x, y) in pairs.items():
+        ok = len(x) >= 3 and len(set(y)) >= 2
+        out[f"spearman_{name}_{split}"] = float(spearmanr(x, y)[0]) if ok else float("nan")
+    return out
+
+
+def _first_label(p: Dict[str, Any], key: str) -> str:
+    vals = [x for x in np.atleast_1d(np.asarray(p.get(key), dtype=object))
+            if isinstance(x, str) and x.strip() and x.strip().lower() != "nan"]
+    return vals[0] if vals else "UNK"
+
+
+def subtype_by(key: str, subtypes, patients, n_subtypes: int) -> Dict[str, Any]:
+    labels = [_first_label(p, key) for p in patients]
+    levels = sorted({x for x in labels if x != "UNK"})
+    table = np.zeros((n_subtypes, len(levels)), dtype=int)
+    for z, lab in zip(np.asarray(subtypes, int), labels):
+        if lab in levels:
+            table[z, levels.index(lab)] += 1
+    return {"levels": levels, "table": table.tolist(), "cramers_v": _cramers_v(table)}
+
+
+def external_checks(est, data: Dataset, val_beta, val_subtypes) -> Dict[str, Any]:
+    """Staging correlations, subtype x site / TD-PIGD class / genetic subgroup. Never used for selection."""
+    z = int(est.n_subtypes)
+    out = {**staging_spearman(data.x_train, est.final_beta_, "train"),
+           **staging_spearman(data.x_val, val_beta, "val")}
+    for key, name in (("SITE", "site"), ("Classification", "classification"), ("GENETIC", "genetic")):
+        for split, subs, pts in (("train", est.final_assignments, data.x_train),
+                                 ("val", val_subtypes, data.x_val)):
+            tab = subtype_by(key, subs, pts, z)
+            out[f"{name}_{split}"] = tab
+            out[f"{name}_cramers_v_{split}"] = tab["cramers_v"]
+    return out

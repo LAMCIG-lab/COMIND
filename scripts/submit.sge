@@ -1,0 +1,24 @@
+#!/bin/bash
+# Generic COMIND worker array for SGE (LONI). Submitted by scripts/submit_arms.py --scheduler sge,
+# which sets -N, -o, -t 1-N and -v CONFIG=...,ARM=...,NSUB=...,COMIND_ROOT=...[,COMIND_DATA=...][,N_TRIALS=...]
+# Memory: h_vmem counts VIRTUAL memory (JAX reserves a lot); check finished tasks with
+#   qacct -j <JOB_ID> | grep -E "maxvmem|ru_wallclock|exit_status"
+#$ -S /bin/bash
+#$ -q compute.q
+#$ -l h_vmem=6G
+#$ -l h_rt=24:00:00
+#$ -j y
+#$ -m n
+
+set -eo pipefail
+TASK="${SGE_TASK_ID:-1}"
+source /usr/local/bin/.anaconda3-bashrc
+conda activate "${COMIND_ENV:-comind}"
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONUNBUFFERED=1
+export PYTHONPATH="${COMIND_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+export XLA_FLAGS="${XLA_FLAGS:-} --xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
+export JAX_PLATFORMS=cpu
+echo "JOB_ID=${JOB_ID:-} SGE_TASK_ID=${TASK} host=$(hostname) CONFIG=${CONFIG} ARM=${ARM} NSUB=${NSUB} N_TRIALS=${N_TRIALS:-config}"
+sleep $(( 3 * (TASK - 1) ))  # stagger journal opens
+python "${COMIND_ROOT}/scripts/run_experiment.py" "${CONFIG}" --arm "${ARM}" --n-subtypes "${NSUB}" \
+    ${N_TRIALS:+--n-trials "${N_TRIALS}"} ${SMOKE:+--smoke}

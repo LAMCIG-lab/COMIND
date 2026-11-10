@@ -1,0 +1,158 @@
+"""ENIGMA-PD loader on tiny fake site CSVs (no real data)."""
+import os
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from COMIND_transformer.experiment import enigma_pd as E
+
+SITES = ("ppmi", "singapore", "stanford", "oxford")
+NSD_LABELS = ["Not NSD", "2a", "2b", "3", "3", "4", "Not NSD", "3", "4", "2b", "3", "Not NSD"]
+
+
+def _site_frame(site, rng, n_subj=12):
+    rows = []
+    for i in range(n_subj):
+        pid = 3000 + i if site == "ppmi" else f"{site[:3].upper()}{i:03d}"
+        for v, months in enumerate((0.0, 12.0, 24.0)[: 2 + i % 2]):
+            r = {"participant_id": pid, "session_id": f"ses-{v}", "time": months + (-6.0 if site == "oxford" else 0.0),
+                 "timedif_clinical": 0.0, "fail": False, "Sex": "M", "Age": 60 + i, "HY": 1 + i % 3,
+                 "MoCA": float(27 - i % 5 - v), "TD_mean_ON": 0.3 + 0.05 * v, "PIGD_mean_ON": 0.2 + 0.1 * v,
+                 "Classification_ON": "TD", "UPDRSIII_ON": 20.0 + v}
+            if site != "stanford":
+                r.update(TD_mean_OFF=0.4 + 0.05 * v, PIGD_mean_OFF=0.25 + 0.1 * v,
+                         Classification_OFF="PIGD", UPDRSIII_OFF=25.0 + v)
+            if site == "ppmi":
+                r["NSD_STAGE"] = NSD_LABELS[i] if i < len(NSD_LABELS) else np.nan
+                r["subgroup"] = ("Sporadic PD", "GBA", "LRRK2")[i % 3]
+            for c in E.IMAGING:
+                r[c] = rng.normal(-0.5, 1.0)
+            rows.append(r)
+    return pd.DataFrame(rows)
+
+
+@pytest.fixture(scope="module")
+def fake(tmp_path_factory):
+    base = tmp_path_factory.mktemp("dpmost")
+    rng = np.random.default_rng(0)
+    frames = {}
+    for site in SITES:
+        d = _site_frame(site, rng, n_subj=14 if site == "ppmi" else 12)
+        frames[site] = d
+        os.makedirs(base / f"analysis_{site}")
+        d.to_csv(base / f"analysis_{site}" / f"data_{site}_pd.csv", index=False)
+    # Plant cases on PPMI subject 3001 (2 visits) and 3002 (3 visits).
+    d = frames["ppmi"]
+    d.loc[(d.participant_id == 3001) & (d.session_id == "ses-0"), "L_precuneus_Z_predict"] = -7.0
+    d.loc[(d.participant_id == 3001) & (d.session_id == "ses-0"), "L_insula_Z_predict"] = -1.5
+    d.loc[(d.participant_id == 3001) & (d.session_id == "ses-0"), "Left-Lateral-Ventricle_Z_predict"] = 2.0
+    d.loc[(d.participant_id == 3002) & (d.session_id == "ses-1"), "timedif_clinical"] = -9.0  # 9 months before MRI
+    d.to_csv(base / "analysis_ppmi" / "data_ppmi_pd.csv", index=False)
+    labels = E.CONNECTED_IMAGING[::-1]  # file order differs from x_cols order
+    k = pd.DataFrame(rng.uniform(0, 1, (82, 82)), index=labels, columns=labels)
+    k.to_csv(base / "K.csv")
+    data = E.load(str(base), str(base / "K.csv"), t_max=40.0, seed=75)
+    site = E.load(str(base), str(base / "K.csv"), t_max=40.0, seed=75, split="site")
+    return data, frames, site
+
+
+def _patient(data, pid):
+    for p in data.x_train + data.x_val:
+        if str(p["id"]) == str(pid):
+            return p
+    raise KeyError(pid)
+
+
+def test_columns_and_groups(fake):
+    data, *_ = fake
+    assert len(data.x_cols) == 87 and data.x_cols[-3:] == E.CLINICAL_COLS
+    assert data.x_cols[82:84] == E.VENTRICLES
+    assert list(data.groups["clinical"]) == [84, 85, 86]
+
+
+def test_signs_masking_and_raw_clinical(fake):
+    data, *_ = fake
+    p = _patient(data, 3001)
+    X, dt = np.asarray(p["X_obs"], float), np.asarray(p["dt"], float)
+    j = int(np.argmin(dt))
+    col = data.x_cols.index
+    assert np.isnan(X[j, col("L_precuneus_Z_predict")])               # |z| > 5 masked
+    assert X[j, col("L_insula_Z_predict")] == pytest.approx(1.5)        # imaging flipped
+    assert X[j, col("Left-Lateral-Ventricle_Z_predict")] == pytest.approx(2.0)  # ventricle not flipped
+    assert np.asarray(p["MoCA__raw"], float)[j] == pytest.approx(26.0)  # raw MoCA back on 0-30
+    assert np.asarray(p["TD_mean__raw"], float)[j] == pytest.approx(0.4)  # state "either": OFF first
+
+
+def test_clinical_z_signs(fake):
+    data, *_ = fake
+    z = data.info["clinical_z"]
+    assert z["MoCA"]["sign"] == -1.0 and z["TD_mean"]["sign"] == 1.0
+    p = _patient(data, 3004)   # MoCA 27 - 4 = 23: below the training mean, so worse = positive z
+    assert np.asarray(p["X_obs"], float)[0, 84] > 0
+
+
+def test_unpaired_clinical_and_dt(fake):
+    data, *_ = fake
+    p = _patient(data, 3002)
+    X, dt = np.asarray(p["X_obs"], float), np.asarray(p["dt"], float)
+    assert dt.min() == 0.0
+    assert len(dt) == 3   # 2 MRI visits + 1 clinical-only visit
+    clin_only = np.isnan(X[:, :84]).all(axis=1) & np.isfinite(X[:, 84:]).any(axis=1)
+    img_only = np.isfinite(X[:, :84]).any(axis=1) & np.isnan(X[:, 84:]).all(axis=1)
+    assert clin_only.sum() == 1 and img_only.sum() == 1
+    assert dt[clin_only][0] == pytest.approx(1.0 - 0.75)
+    for q in data.x_train + data.x_val:
+        assert np.asarray(q["dt"], float).min() == 0.0   # Oxford times are negative in the raw file
+
+
+def test_string_ids_and_connectome(fake):
+    data, *_ = fake
+    assert all(isinstance(p["id"], str) for p in data.x_train + data.x_val)
+    assert not data.info["prepare"]["ids_site_prefixed"]
+    deg = data.K.sum(axis=0) + data.K.sum(axis=1)
+    assert np.all(deg[:82] > 0) and np.all(deg[82:] == 0)
+
+
+def test_val_is_stratified_half_of_nsd_labelled_ppmi(fake):
+    data, frames, _ = fake
+    d = frames["ppmi"]
+    labelled = {str(i) for i in d.dropna(subset=["NSD_STAGE"]).participant_id.unique()}
+    val = {str(p["id"]) for p in data.x_val}
+    assert val <= labelled
+    assert all(p["SITE"][0] == "ppmi" for p in data.x_val)
+    strata = data.info["nsd_strata (0 = Not NSD)"]
+    assert strata["0"]["val"] >= 1   # Not NSD subjects can be in val
+    assert sum(s["val"] for s in strata.values()) == len(val)
+    assert data.info["n_ppmi_no_nsd_label"] == 2
+    beta = np.array([p["initial_beta"] for p in data.x_train])
+    assert np.all((beta >= 0) & (beta <= 20.0)) and beta.std() > 1.0   # random uniform(0, t_max / 2)
+    assert all("initial_beta" not in p for p in data.x_val)
+
+
+def test_site_split_ppmi_val_and_genetics(fake):
+    _, frames, site = fake
+    assert {p["SITE"][0] for p in site.x_val} == {"ppmi"}
+    assert {p["SITE"][0] for p in site.x_train} == {"singapore", "stanford", "oxford"}
+    assert len(site.x_val) == frames["ppmi"].participant_id.nunique()
+    assert site.info["split"] == "site" and site.info["val_sites"] == ["ppmi"]
+    assert {E._first_label(p, "GENETIC") for p in site.x_val} == {"Sporadic PD", "GBA", "LRRK2"}
+    assert {E._first_label(p, "GENETIC") for p in site.x_train} == {"UNK"}
+    assert all("initial_beta" in p for p in site.x_train) and all("initial_beta" not in p for p in site.x_val)
+    tab = E.subtype_by("GENETIC", np.zeros(len(site.x_val), int), site.x_val, 2)
+    assert tab["levels"] == ["GBA", "LRRK2", "Sporadic PD"] and sum(map(sum, tab["table"])) == len(site.x_val)
+
+
+def test_load_extra_matches_the_fitted_dataset(fake, tmp_path_factory):
+    """A held-out site re-read through load_extra gives the same patients as load() (same clinical z)."""
+    _, frames, site = fake
+    path = tmp_path_factory.mktemp("extra") / "data_ppmi_prodro.csv"
+    frames["ppmi"].to_csv(path, index=False)
+    extra, info = E.load_extra(str(path), "ppmi", site.info["clinical_z"])
+    by_id = {str(p["id"]): p for p in extra}
+    assert info["n_subjects"] == len(site.x_val) and set(by_id) == {str(p["id"]) for p in site.x_val}
+    for p in site.x_val:
+        q = by_id[str(p["id"])]
+        np.testing.assert_allclose(q["dt"], p["dt"])
+        np.testing.assert_allclose(q["X_obs"], p["X_obs"], equal_nan=True)
+        assert list(q["GENETIC"]) == list(p["GENETIC"])

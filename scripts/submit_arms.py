@@ -5,10 +5,11 @@ qsub one worker array per (arm, n_subtypes) of an experiment config.
     python scripts/submit_arms.py <config> --n-subtypes 1 2 3 4 5 --workers 6 12 16 20 24
     python scripts/submit_arms.py <config> --n-subtypes 4 --arms S1 S2 --dry-run   # print qsub lines
     python scripts/submit_arms.py <config> --arms W0 --n-subtypes 1 2 3 4 5 --workers 20 --n-trials 200  # extend
+    python scripts/submit_arms.py <config> --scheduler sge --n-subtypes 1 2 3 4 5 --workers 6 12 20 28 30  # LONI
 
 Fit time grows about linearly with Z (Z=5 is ~8x Z=1), so one worker count per Z
 lets every study finish at about the same time. Arms are submitted in the order
-given; with more jobs than free cores, Torque starts them first-come first-served
+given; with more jobs than free cores, the scheduler starts them first-come first-served
 and a worker exits once its study has n_trials, freeing its core for the next.
 
 Job IDs are appended to <experiment>/jobs.txt. Run a smoke trial first
@@ -17,11 +18,25 @@ Job IDs are appended to <experiment>/jobs.txt. Run a smoke trial first
 import argparse
 import datetime as dt
 import os
+import re
 import subprocess
 
 from COMIND_transformer.experiment.config import arm_names, load_config
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def array_range(scheduler: str, n: int) -> str:
+    if scheduler == "sge":
+        return f"1-{n}"
+    return "0" if n == 1 else f"0-{n - 1}"  # Torque rejects "0-0"
+
+
+def job_id(qsub_stdout: str) -> str:
+    """PBS prints the ID; SGE prints 'Your job-array 1234.1-20:1 ("name") has been submitted'."""
+    out = qsub_stdout.strip()
+    m = re.match(r"Your job(?:-array)? (\d+)", out)
+    return m.group(1) if m else out
 
 
 def main():
@@ -32,6 +47,9 @@ def main():
     ap.add_argument("--workers", type=int, nargs="+", default=[16],
                     help="array size per (arm, Z): one number, or one per --n-subtypes value")
     ap.add_argument("--n-trials", type=int, help="override the config's study budget, e.g. to extend finished studies")
+    ap.add_argument("--scheduler", choices=["pbs", "sge"], default="pbs",
+                    help="pbs: submit.pbs, tasks 0..n-1; sge (LONI): submit.sge, tasks 1..n")
+    ap.add_argument("--hold-jid", help="SGE / PBS: start only after these job IDs finish (comma-separated)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -50,15 +68,14 @@ def main():
                 env += f",N_TRIALS={args.n_trials}"
             load_config(config, arm=None if arm == "main" else arm, n_subtypes=z)  # validate now
             logs = os.path.join(exp_dir, arm, f"k{z}", "logs")
-            cmd = ["qsub", "-N", f"{os.path.basename(exp_dir)[:8]}_{arm}_k{z}", "-o", logs + "/",
-                   "-t", "0" if n_workers == 1 else f"0-{n_workers - 1}",  # Torque rejects "0-0"
-                   "-v", env,
-                   os.path.join(ROOT, "scripts", "submit.pbs")]
+            cmd = ["qsub", *(["-hold_jid", args.hold_jid] if args.hold_jid else []), "-N", f"{os.path.basename(exp_dir).split('_', 3)[-1][:8]}_{arm}_k{z}", "-o", logs + "/",
+                   "-t", array_range(args.scheduler, n_workers), "-v", env,
+                   os.path.join(ROOT, "scripts", f"submit.{args.scheduler}")]
             if args.dry_run:
                 print(" ".join(cmd))
                 continue
             os.makedirs(logs, exist_ok=True)
-            job = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.strip()
+            job = job_id(subprocess.run(cmd, capture_output=True, text=True, check=True).stdout)
             line = f"{dt.datetime.now():%Y-%m-%d %H:%M} {arm} k{z} {job}"
             print(line)
             with open(os.path.join(exp_dir, "jobs.txt"), "a") as f:
