@@ -24,6 +24,10 @@ ap.add_argument("--out")
 ap.add_argument("--test")
 ap.add_argument("--n-subtypes", type=int, help="open the notebook on this Z instead of the Tukey choice")
 ap.add_argument("--selection", default="z_selection.json", help="e.g. z_selection_minz3.json")
+ap.add_argument("--bump-k2", action="store_true",
+                help="if Tukey picks Z=2, open on Z=3, unless Z=3 has a higher CVIC than Z=2, then Z=4")
+ap.add_argument("--prodromal-only", action="store_true",
+                help="ENIGMAPD with a ppmi_prodromal site: write only the setup, selection and prodromal cells")
 ap.add_argument("--prodromal-csv", help="ENIGMAPD: a DPMoSt-format CSV to transform with the loaded model "
                 "(e.g. analysis_ppmi/data_ppmi_prodro.csv)")
 args = ap.parse_args()
@@ -31,6 +35,8 @@ DS, ARM, EXP_NAME, TEST = args.ds, args.arm, args.exp_name, args.test
 SELECTION = args.selection
 N_SUB = args.n_subtypes
 PRODRO_CSV = args.prodromal_csv
+BUMP_K2 = args.bump_k2
+PRODRO_ONLY = args.prodromal_only
 EXP = os.path.join(ROOT, "experiments", EXP_NAME)
 COMIND_DATA = os.environ.get("COMIND_DATA", "/home/dsemchin/data")
 OUT = args.out or (f"{EXP}/analyze_results.ipynb" if ARM == "W0" else f"{EXP}/analyze_results_{ARM}.ipynb")
@@ -55,6 +61,12 @@ COHORT = {
                 + ("Val = every subject of " + " / ".join(CFG.get("data", {}).get("val_sites", ["ppmi"]))
                    + "; train = the other sites."
                    if CFG.get("data", {}).get("split") == "site" else
+                   "Sites: " + ", ".join(CFG.get("data", {}).get("sites", [])) + ". PPMI PD + PPMI prodromal are "
+                   "split 50/50 into train / val, stratified on final NSD stage x subgroup (2a and 2b apart); "
+                   + " / ".join(CFG.get("data", {}).get("train_subgroups", ["Hyposmia"])) + ", subjects without an "
+                   "NSD label and strata of < 2 subjects all go to training. Val = the other half of PPMI; train "
+                   "= that half plus Oxford, Singapore and Stanford."
+                   if CFG.get("data", {}).get("split") == "ppmi_strat" else
                    "Val = a half of the PPMI subjects with an NSD label (Not NSD included), stratified by NSD stage; "
                    "train = everyone else (other sites and PPMI without an NSD label)."),
 }[DS]
@@ -124,6 +136,7 @@ EXP_DIR = "{EXP}"
 COMIND_ROOT = "{ROOT}"
 ARM = "{ARM}"
 N_SUBTYPES = {N_SUB}    # None = the Tukey choice below; set an int to inspect another Z
+BUMP_K2 = {BUMP_K2}   # Tukey picks Z=2 -> use Z=3, or Z=4 if Z=3 has a higher CVIC than Z=2
 TRIAL = None         # None = the chosen (lowest search-CVIC) trial of that Z
 CLIP_OBS = True      # clip observations to [0, 1] in ODE space
 MAX_PATIENTS = 500   # spaghetti plots: patients sampled per split
@@ -198,6 +211,10 @@ plt.show()
 
 code('''
 Z = int(N_SUBTYPES or selection["selected_n_subtypes"])
+if BUMP_K2 and not N_SUBTYPES and Z == 2:
+    # Rule for this run: Z=2 is too coarse, so take Z=3, unless Z=3 scores worse (higher CVIC) than Z=2, then Z=4.
+    Z = 3 if cvic.get(3, float("inf")) <= cvic[2] else 4
+    print(f"Tukey picked Z=2; bump rule -> Z={Z}")
 STUDY = os.path.join(EXP_DIR, ARM, f"k{Z}")
 trials = R.trials_table(STUDY)
 if TRIAL is None:
@@ -216,6 +233,7 @@ print(f"train n={int((subjects.split == 'train').sum())}, val n={int((subjects.s
       f"{len(names)} biomarkers")
 ''')
 
+N_CORE = len(cells)   # setup + selection + load: the head of a --prodromal-only notebook
 md("## Search progress\n\nThe search minimises CV LSE (the Optuna objective" + ("" if ARM == "W0" else ", weighted") + ").")
 
 code('''
@@ -865,7 +883,7 @@ for i, (stage, name, site) in enumerate(panels):
     for j, split in enumerate(("train", "val")):
         d = final_obs[stage][final_obs[stage].split == split].copy()
         if site is not None:
-            d = d[d.SITE == site]
+            d = d[d.SITE.astype(str).str.startswith(site)]   # ppmi, ppmi_pd, ppmi_prodromal
         d["cat"] = d[stage].map(label[stage])
         order_ = [c for c in axis_order[stage] if c in set(d.cat)]
         ax = axes[i, j]
@@ -978,7 +996,7 @@ def chi2_text(ct):
 
 for split in ("train", "val"):
     p = per[per.split == split]
-    cols = ("site", "TD/PIGD", "sex") if split == "train" else ("TD/PIGD", "sex")   # val is PPMI only
+    cols = ("site", "TD/PIGD", "sex") if p.site.nunique() > 1 else ("TD/PIGD", "sex")   # PPMI-only val: no site
     fig, axes = plt.subplots(1, 2 * len(cols), figsize=(6 * len(cols) + 4, 3.8))
     for ax_i, col in enumerate(cols):
         d = p.dropna(subset=[col])
@@ -1200,6 +1218,181 @@ plt.show()
 ''')
 
 
+P0 = len(cells)
+if DS == "ENIGMAPD" and "ppmi_prodromal" in CFG.get("data", {}).get("sites", []):
+    md("## PPMI prodromal inside the model\n\n"
+       "Here PPMI prodromal is a fitted site: PPMI PD and prodromal are split 50/50 (stratified on NSD x subgroup; "
+       "Hyposmia, unlabelled subjects and singleton strata in training). So prodromal subjects appear in both train "
+       "and val. Cohorts below: other sites (Oxford, Singapore, Stanford; all train), PPMI PD and PPMI prodromal, "
+       "each by split. Chi-squared compares the subtype mix of prodromal vs PPMI PD.")
+    code('''
+from scipy.stats import mannwhitneyu
+from COMIND_transformer.experiment import enigma_pd as EPD
+
+VM = R.visit_metadata(t)
+colors = [plt.cm.tab10(k % 10) for k in range(Z)]
+sub_names = [f"subtype {k + 1}" for k in range(Z)]
+
+
+def first_label(g, col):
+    v = g[col].dropna().astype(str).str.strip()
+    v = v[(v != "") & (v.str.lower() != "nan")]
+    return v.iloc[0] if len(v) else np.nan
+
+
+def heat(ct, title, ax, pct=False):
+    sns.heatmap(ct, ax=ax, annot=True, fmt=".1f" if pct else "d", cmap="YlOrRd" if pct else "Blues",
+                vmin=0 if pct else None, vmax=100 if pct else None, linewidths=0.5, linecolor="white")
+    ax.set_title(title, fontsize=10)
+    ax.set_yticklabels(ax.get_yticklabels(), rotation=0)
+
+
+def chi2_text(ct):
+    ct = ct.loc[ct.sum(axis=1) > 0, ct.sum(axis=0) > 0]
+    if ct.shape[0] < 2 or ct.shape[1] < 2:
+        return "n/a"
+    chi2, pval, dof, _ = chi2_contingency(ct)
+    n, k = ct.to_numpy().sum(), min(ct.shape) - 1
+    return f"chi2={chi2:.1f}, dof={dof}, p={pval:.3g}, Cramer's V={np.sqrt(chi2 / (n * k)):.3f}"
+
+
+site_of = VM.sort_values("time").groupby(["split", "id"]).SITE.first()
+VM["cohort"] = VM.SITE.map({"ppmi_pd": "PPMI PD", "ppmi_prodromal": "PPMI prodromal"}).fillna("Other sites")
+SUBJ = t.subjects[["id", "split", "beta", "subtype"]].copy()
+SUBJ["site"] = [site_of.get((sp, i)) for sp, i in zip(SUBJ.split, SUBJ.id)]
+SUBJ["cohort"] = SUBJ.site.map({"ppmi_pd": "PPMI PD", "ppmi_prodromal": "PPMI prodromal"}).fillna("Other sites")
+SUBJ["cohort_split"] = SUBJ.cohort + " (" + SUBJ.split + ")"
+COH_ORDER = ["Other sites (train)", "PPMI PD (train)", "PPMI PD (val)", "PPMI prodromal (train)", "PPMI prodromal (val)"]
+ct = pd.crosstab(SUBJ.cohort_split, SUBJ.subtype.map(lambda k: f"subtype {k + 1}")).reindex(
+    index=COH_ORDER, columns=sub_names, fill_value=0)
+fig, axes = plt.subplots(1, 2, figsize=(13, 3.6))
+heat(ct, "cohort x subtype (counts)", axes[0])
+heat((100 * ct.div(ct.sum(axis=1).replace(0, np.nan), axis=0)).fillna(0), "cohort x subtype (row %)", axes[1], pct=True)
+plt.tight_layout()
+plt.show()
+ppmi = SUBJ[SUBJ.cohort != "Other sites"]
+for name, d in (("train + val", ppmi), ("val only", ppmi[ppmi.split == "val"]), ("train only", ppmi[ppmi.split == "train"])):
+    c = pd.crosstab(d.cohort, d.subtype).reindex(columns=range(Z), fill_value=0)
+    print(f"subtype mix, PPMI prodromal vs PPMI PD, {name:11s}: {chi2_text(c)}")
+''')
+    md("### Disease time (beta): other sites, PPMI PD and PPMI prodromal\n\n"
+       "Shared bins. Mann-Whitney U compares prodromal with PPMI PD (same site and protocol, so a difference is "
+       "disease stage rather than scanner), for train + val and for val alone.")
+    code('''
+groups = [("All PD (other sites + PPMI PD)", SUBJ[SUBJ.cohort != "PPMI prodromal"], "0.4"),
+          ("Other sites (Oxford, Singapore, Stanford)", SUBJ[SUBJ.cohort == "Other sites"], "C0"),
+          ("PPMI PD", SUBJ[SUBJ.cohort == "PPMI PD"], "C1"),
+          ("PPMI prodromal", SUBJ[SUBJ.cohort == "PPMI prodromal"], "C2")]
+bins = np.linspace(0, float(est.t_max), 41)
+fig, axes = plt.subplots(1, len(groups) + 1, figsize=(5 * (len(groups) + 1), 3.8), sharex=True)
+for ax, (name, d, c) in zip(axes, groups):
+    for sp, a in (("train", 0.85), ("val", 0.45)):
+        ds = d[d.split == sp]
+        if len(ds):
+            ax.hist(ds.beta, bins=bins, color=c, alpha=a, edgecolor="white", label=f"{sp} n={len(ds)}")
+    ax.set(title=f"{name}\\nn={len(d)}, median={d.beta.median():.1f} y", xlabel="beta (years)", ylabel="subjects")
+    ax.legend(fontsize=7)
+    ax.grid(True, alpha=0.3)
+for name, d, c in groups[1:]:
+    axes[-1].hist(d.beta, bins=bins, density=True, histtype="step", lw=2, color=c, label=name.split(" (")[0])
+axes[-1].set(title="overlay (density)", xlabel="beta (years)")
+axes[-1].legend(fontsize=7)
+axes[-1].grid(True, alpha=0.3)
+plt.tight_layout()
+plt.show()
+for name, sel in (("train + val", SUBJ.split.notna()), ("val only", SUBJ.split == "val")):
+    a = SUBJ[sel & (SUBJ.cohort == "PPMI prodromal")].beta
+    b = SUBJ[sel & (SUBJ.cohort == "PPMI PD")].beta
+    mw = mannwhitneyu(a, b)
+    print(f"beta, prodromal (median {a.median():.1f}) vs PPMI PD (median {b.median():.1f}), {name}: "
+          f"Mann-Whitney U={mw.statistic:.0f}, p={mw.pvalue:.3g}")
+
+fig, axes = plt.subplots(1, Z, figsize=(4.2 * Z, 3.3), sharex=True)
+for k, ax in enumerate(np.atleast_1d(axes)):
+    for name, d, c in groups[2:]:
+        dk = d[d.subtype == k]
+        ax.hist(dk.beta, bins=bins, density=True, alpha=0.5, color=c, label=f"{name} n={len(dk)}")
+    ax.set(title=f"subtype {k + 1}", xlabel="beta (years)")
+    ax.legend(fontsize=7)
+    ax.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.show()
+''')
+    md("### Genetic / prodromal subgroup x subtype\n\n"
+       "`subgroup` (Hyposmia left out; it is all in training anyway) against subtype, for prodromal alone and for "
+       "PPMI PD + prodromal pooled, each on val only (the holdout) and on train + val. Chi-squared on all rows, "
+       "and again with rows of fewer than 5 subjects dropped.")
+    code('''
+GEN = (VM.sort_values("time").groupby(["split", "id"])
+       .apply(lambda g: pd.Series({"subtype": int(g.subtype.iloc[0]), "genetic": first_label(g, "GENETIC"),
+                                   "cohort": g.cohort.iloc[0]}), include_groups=False)
+       .reset_index().dropna(subset=["genetic"]))
+GEN = GEN[(GEN.cohort != "Other sites") & (GEN.genetic != "Hyposmia")]
+tables = [("PPMI prodromal, val", GEN[(GEN.cohort == "PPMI prodromal") & (GEN.split == "val")]),
+          ("PPMI prodromal, train + val", GEN[GEN.cohort == "PPMI prodromal"]),
+          ("PPMI PD + prodromal, val", GEN[GEN.split == "val"]),
+          ("PPMI PD + prodromal, train + val", GEN)]
+for name, d in tables:
+    ct = pd.crosstab(d.genetic, d.subtype.map(lambda k: f"subtype {k + 1}")).reindex(columns=sub_names, fill_value=0)
+    ct = ct.loc[ct.sum(axis=1).sort_values(ascending=False).index]
+    big = ct[ct.sum(axis=1) >= 5]
+    print(f"{name}: n={len(d)}\\n  all rows:        {chi2_text(ct)}\\n  rows with n>=5:  {chi2_text(big)}")
+    fig, axes = plt.subplots(1, 2, figsize=(13, 0.5 * len(ct) + 2.5))
+    heat(ct, f"{name}: subgroup x subtype (counts)", axes[0])
+    pct = (100 * ct.div(ct.sum(axis=1).replace(0, np.nan), axis=0)).fillna(0)
+    heat(pct, f"{name}: subgroup x subtype (row %)", axes[1], pct=True)
+    plt.tight_layout()
+    plt.show()
+''')
+    md("### NSD stage vs disease time\n\n"
+       "Per subject, the final observed NSD stage against disease time at that visit (beta + dt). NSD-positive "
+       "only (`Not NSD` dropped); 1a / 1b = 1, 2a and 2b kept apart, 4 / 5 / 6 merged into 4+. Kendall tau on the "
+       "ordinal stage (1 < 2a < 2b < 3 < 4+). Panels: prodromal (train + val), PPMI PD + prodromal val (holdout), "
+       "PPMI PD + prodromal train, and all PPMI. Colour = subtype; circles = prodromal, triangles = PPMI PD.")
+    code('''
+NSD_ORDER = ["1", "2a", "2b", "3", "4+"]   # Not NSD dropped
+
+
+def nsd_cat(v):
+    s = str(v).strip().lower()
+    if s in ("2a", "2b"):
+        return s
+    n = EPD.parse_nsd_stage(v)   # 1a / 1b -> 1
+    return None if n is None else ("Not NSD" if n == 0 else ("4+" if n >= 4 else str(n)))
+
+
+NSD = VM[VM.cohort != "Other sites"].copy()
+NSD["cat"] = [nsd_cat(v) for v in NSD["NSD_STAGE"]]
+NSD = NSD.dropna(subset=["cat"]).sort_values("time").groupby(["split", "id"]).tail(1)   # final observed stage
+NSD = NSD[NSD.cat != "Not NSD"].copy()
+NSD["stage"] = NSD.cat.map(NSD_ORDER.index)
+panels = [("PPMI prodromal, train + val", NSD[NSD.cohort == "PPMI prodromal"]),
+          ("PPMI PD + prodromal, val (holdout)", NSD[NSD.split == "val"]),
+          ("PPMI PD + prodromal, train", NSD[NSD.split == "train"]),
+          ("All PPMI (PD + prodromal, train + val)", NSD)]
+fig, axes = plt.subplots(2, 2, figsize=(15, 10))
+for ax, (name, d) in zip(axes.ravel(), panels):
+    order_ = [c for c in NSD_ORDER if c in set(d.cat)]
+    tau, pv = kendalltau(d.stage, d.time) if d.stage.nunique() > 1 else (np.nan, np.nan)
+    print(f"{name}: NSD-positive n={len(d)}  Kendall tau={tau:.3f}, p={pv:.3g}")
+    sns.violinplot(data=d, x="cat", y="time", order=order_, ax=ax, cut=0, inner="box", color="0.88")
+    for (k, coh), dk in d.groupby(["subtype", "cohort"]):
+        xs = np.array([order_.index(c) for c in dk.cat]) + rng.uniform(-0.15, 0.15, len(dk))
+        ax.scatter(xs, dk.time, s=12, alpha=0.7, color=colors[k], marker="o" if coh == "PPMI prodromal" else "^",
+                   zorder=3)
+    counts = d.cat.value_counts()
+    ax.set_xticks(range(len(order_)), [f"{c}\\n(n={counts[c]})" for c in order_])
+    ax.set(title=f"{name}\\nKendall tau={tau:.3f}, p={pv:.3g} (n={len(d)})",
+           xlabel="NSD stage (final observed)", ylabel="disease time = beta + dt (years)")
+    ax.grid(True, alpha=0.3)
+handles = [Line2D([], [], color=colors[k], marker="o", ls="", label=f"subtype {k + 1}") for k in range(Z)]
+handles += [Line2D([], [], color="0.3", marker=m, ls="", label=l) for m, l in (("o", "prodromal"), ("^", "PPMI PD"))]
+axes[0, 1].legend(handles=handles, fontsize=7)
+plt.tight_layout()
+plt.show()
+''')
+P1 = len(cells)
+
 md("## Brain maps: forcing terms and biomarker progression\n\n"
    "`scripts/export_brain_data.py` writes this trial's model curves (model output only, no subject data) to "
    "`<experiment>/brain_maps/<arm>_Z<Z>_trial<T>/`; `scripts/plot_forcing_brains.py` draws each subtype's cortical "
@@ -1242,6 +1435,12 @@ def to_lines(s):
     return [l + "\n" for l in lines[:-1]] + [lines[-1]]
 
 
+if PRODRO_ONLY:
+    title = (f"# {DS}: PPMI prodromal and PPMI PD in the chosen model ({ARM}, s in [{S_LO:g}, {S_HI:g}])\n\n"
+             f"Experiment `{EXP_NAME}`. Standalone: setup, Z selection and model load, then the prodromal cells only "
+             "(no search, trajectory or spaghetti plots). The full analysis is `analyze_results_W0.ipynb`.\n\n"
+             f"- **Cohort:** {COHORT}")
+    cells = [("markdown", title)] + cells[1:N_CORE] + cells[P0:P1]
 nb = {
     "cells": [
         ({"cell_type": "markdown", "metadata": {}, "source": to_lines(s)} if kind == "markdown" else
