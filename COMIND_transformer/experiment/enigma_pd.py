@@ -25,6 +25,10 @@ Differences from ``prepare_data`` (this run breaks away from the DPMoSt split):
   (``split_seed``); strata with fewer than 2 subjects go to train. PPMI subjects
   with no NSD label and every other site are train. ``split="site"``: every
   subject of ``val_sites`` (default PPMI) is val, every other site is train.
+  ``split="ppmi_strat"``: PPMI PD + prodromal (sites ``ppmi_pd`` / ``ppmi_prodromal``,
+  ``analysis_ppmi/data_ppmi_{pd,prodro}.csv``) split 50 / 50 stratified on the final NSD
+  stage (2a / 2b apart, 4+ merged) x subgroup; ``train_subgroups`` (Hyposmia), PPMI
+  without an NSD label, strata of 1 and the other sites are train (``ppmi_strat_split``).
 - PPMI's genetic ``subgroup`` (Sporadic PD / GBA / LRRK2 / PRKN) is carried as
   metadata ``GENETIC`` (missing at the other sites); never a model input.
 - ``time`` is years since each subject's first visit (clinical-only visits can
@@ -55,6 +59,10 @@ ID_COL, TIME_COL = "subj_id", "time"
 SUFFIX = "_Z_predict"
 SITES = ("ppmi", "singapore", "stanford", "oxford")
 NSD_SITE = "ppmi"
+# Sites whose file is not analysis_<site>/data_<site>_pd.csv. "ppmi" (PD only) stays for older experiments.
+SITE_FILES = {"ppmi_pd": os.path.join("analysis_ppmi", "data_ppmi_pd.csv"),
+              "ppmi_prodromal": os.path.join("analysis_ppmi", "data_ppmi_prodro.csv")}
+PPMI_SITES = ("ppmi", "ppmi_pd", "ppmi_prodromal")
 CLINICAL_TIMEDIF_MONTHS = 3.0
 CLINICAL_RANGES = {"MoCA": (0.0, 30.0), "TD_mean": (0.0, 4.0), "PIGD_mean": (0.0, 4.0)}
 CLINICAL_COLS = ["MoCA", "TD_mean", "PIGD_mean"]
@@ -202,7 +210,7 @@ def read_sites(data_dir: str, sites: Sequence[str], state: str) -> tuple:
                             "n_clinical_cells_masked": 0, "raw_rows": {}}
     frames = []
     for site in sites:
-        path = os.path.join(data_dir, f"analysis_{site}", f"data_{site}_pd.csv")
+        path = os.path.join(data_dir, SITE_FILES.get(site, os.path.join(f"analysis_{site}", f"data_{site}_pd.csv")))
         d, n_img, n_clin = _read_csv(path, site, state)
         meta["n_imaging_cells_masked"] += n_img
         meta["n_clinical_cells_masked"] += n_clin
@@ -241,6 +249,57 @@ def nsd_split(df: pd.DataFrame, seed: int) -> tuple:
     return train_ids, val_ids, info
 
 
+def nsd_stratum(val) -> Optional[str]:
+    """NSD stage for stratifying: "Not NSD", "1" (1a / 1b), "2a", "2b", "3", "4+" (4 / 5 / 6); None = missing."""
+    s = str(val).strip().lower()
+    if s in ("2a", "2b"):
+        return s
+    n = parse_nsd_stage(val)
+    return None if n is None else ("Not NSD" if n == 0 else ("4+" if n >= 4 else str(n)))
+
+
+def ppmi_strat_split(df: pd.DataFrame, seed: int, train_subgroups: Sequence[str] = ("Hyposmia",)) -> tuple:
+    """PPMI (PD + prodromal) split 50 / 50, stratified on final NSD stage x subgroup; the rest train.
+
+    Stratum = (last labelled NSD stage, 2a / 2b apart, 4+ merged) x ``GENETIC`` subgroup. Train only:
+    PPMI subjects without an NSD label, subgroups in ``train_subgroups`` (Hyposmia is a symptom, not a
+    genetic group), strata with fewer than 2 subjects, and every non-PPMI site.
+    """
+    ids = df[ID_COL].unique()
+    ppmi = df[df["SITE"].isin(PPMI_SITES)].sort_values(TIME_COL)
+    stage = {pid: nsd_stratum(v) for pid, v in
+             ppmi.dropna(subset=["NSD_STAGE"]).groupby(ID_COL)["NSD_STAGE"].last().items()}
+    stage = {pid: s for pid, s in stage.items() if s is not None}
+
+    def first_sub(g):
+        v = g.dropna().astype(str).str.strip()
+        v = v[(v != "") & (v.str.lower() != "nan")]
+        return v.iloc[0] if len(v) else "unknown"
+
+    sub = ppmi.groupby(ID_COL)["GENETIC"].agg(first_sub).to_dict()
+    held = set(map(str, train_subgroups))
+    strata = {pid: f"{st} | {sub.get(pid, 'unknown')}" for pid, st in stage.items()
+              if sub.get(pid, "unknown") not in held}
+    counts = Counter(strata.values())
+    pool = sorted(pid for pid, s in strata.items() if counts[s] >= 2)
+    if len(pool) < 2:
+        raise ValueError("fewer than 2 PPMI subjects in splittable strata: no validation set")
+    _, val = train_test_split(pool, test_size=0.5, stratify=[strata[p] for p in pool], random_state=seed)
+    val_set = set(val)
+    train_ids = sorted(str(i) for i in ids if i not in val_set)
+    val_ids = sorted(str(i) for i in val_set)
+    by_stratum = {s: {"total": n, "val": sum(1 for p in val_set if strata[p] == s)} for s, n in sorted(counts.items())}
+    n_ppmi = ppmi[ID_COL].nunique()
+    info = {"split": "ppmi_strat", "strata (NSD | subgroup)": by_stratum,
+            "train_only_subgroups": sorted(held),
+            "n_ppmi_train_only_subgroup": int(sum(1 for pid in stage if sub.get(pid, "unknown") in held)),
+            "n_ppmi_no_nsd_label": int(n_ppmi - len(stage)),
+            "strata_folded_into_train": sorted(s for s, n in counts.items() if n < 2),
+            "val_by_site": {str(k): int(v) for k, v in
+                            df[df[ID_COL].isin(val_set)].groupby("SITE")[ID_COL].nunique().items()}}
+    return train_ids, val_ids, info
+
+
 def site_split(df: pd.DataFrame, val_sites: Sequence[str]) -> tuple:
     """Val = every subject of ``val_sites``; train = every other site."""
     val_sites = [str(v) for v in val_sites]
@@ -258,7 +317,8 @@ def site_split(df: pd.DataFrame, val_sites: Sequence[str]) -> tuple:
 # ---------------------------------------------------------------- loader
 def load(data_csv: str, connectome: str, *, t_max: float = 40.0, seed: int = 75,
          sites: Sequence[str] = SITES, state: str = "either", split_seed: int = 75,
-         missing: str = "mask", split: str = "nsd", val_sites: Sequence[str] = (NSD_SITE,)) -> Dataset:
+         missing: str = "mask", split: str = "nsd", val_sites: Sequence[str] = (NSD_SITE,),
+         train_subgroups: Sequence[str] = ("Hyposmia",)) -> Dataset:
     """``data_csv`` is the DPMoSt base directory holding the ``analysis_<site>/`` folders."""
     if missing != "mask":
         raise ValueError("enigma_pd supports missing='mask' only")
@@ -280,8 +340,10 @@ def load(data_csv: str, connectome: str, *, t_max: float = 40.0, seed: int = 75,
         split_info["split"] = "nsd"
     elif split == "site":
         train_ids, val_ids, split_info = site_split(df, val_sites)
+    elif split == "ppmi_strat":
+        train_ids, val_ids, split_info = ppmi_strat_split(df, split_seed, train_subgroups)
     else:
-        raise ValueError(f"split must be 'nsd' or 'site', got {split!r}")
+        raise ValueError(f"split must be 'nsd', 'site' or 'ppmi_strat', got {split!r}")
     df, z_info = clinical_to_z(df, ID_COL, TIME_COL, CLINICAL_Z, train_ids)
 
     patients = parse_data(df, subj_id_col=ID_COL, time_col=TIME_COL, X_cols=X_COLS,

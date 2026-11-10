@@ -156,3 +156,39 @@ def test_load_extra_matches_the_fitted_dataset(fake, tmp_path_factory):
         np.testing.assert_allclose(q["dt"], p["dt"])
         np.testing.assert_allclose(q["X_obs"], p["X_obs"], equal_nan=True)
         assert list(q["GENETIC"]) == list(p["GENETIC"])
+
+
+def test_ppmi_strat_split_pd_plus_prodromal(tmp_path):
+    """ppmi_pd + ppmi_prodromal sites; 50 / 50 on NSD x subgroup; Hyposmia, unlabelled and singletons train."""
+    rng = np.random.default_rng(1)
+    os.makedirs(tmp_path / "analysis_ppmi")
+    pd_ = _site_frame("ppmi", rng, n_subj=24)
+    pd_["NSD_STAGE"] = np.tile(["2a", "2b", "3", "4", "Not NSD", np.nan], 4).repeat(1)[pd_.participant_id - 3000]
+    pd_["subgroup"] = np.where((pd_.participant_id - 3000) % 2 == 0, "Sporadic PD", "GBA")
+    pd_.to_csv(tmp_path / "analysis_ppmi" / "data_ppmi_pd.csv", index=False)
+    pro = _site_frame("ppmi", rng, n_subj=20)
+    pro["participant_id"] = pro.participant_id + 1000
+    k = pro.participant_id - 4000
+    pro["NSD_STAGE"] = np.where(k < 4, "1a", np.where(k < 10, "Not NSD", "2b"))
+    pro["subgroup"] = np.where(k % 2 == 0, "Hyposmia", "RBD")
+    pro.loc[k == 19, "subgroup"] = "SNCA"                      # singleton stratum -> train
+    pro.to_csv(tmp_path / "analysis_ppmi" / "data_ppmi_prodro.csv", index=False)
+    for site in ("singapore", "stanford", "oxford"):
+        os.makedirs(tmp_path / f"analysis_{site}")
+        _site_frame(site, rng).to_csv(tmp_path / f"analysis_{site}" / f"data_{site}_pd.csv", index=False)
+    labels = E.CONNECTED_IMAGING
+    pd.DataFrame(rng.uniform(0, 1, (82, 82)), index=labels, columns=labels).to_csv(tmp_path / "K.csv")
+    d = E.load(str(tmp_path), str(tmp_path / "K.csv"), split="ppmi_strat",
+               sites=("ppmi_pd", "ppmi_prodromal", "singapore", "stanford", "oxford"))
+    val = {str(p["id"]): p for p in d.x_val}
+    sites = {p["SITE"][0] for p in d.x_val}
+    assert sites == {"ppmi_pd", "ppmi_prodromal"}
+    for p in d.x_val:
+        assert E._first_label(p, "GENETIC") not in ("Hyposmia", "SNCA")
+        assert E._first_label(p, "NSD_STAGE") != "UNK"            # unlabelled PPMI stay in train
+    assert "4019" not in val and not any(str(i) in val for i in range(4000, 4020, 2))   # Hyposmia all train
+    strata = d.info["strata (NSD | subgroup)"]
+    for s, c in strata.items():
+        assert c["val"] == c["total"] // 2 or c["val"] == (c["total"] + 1) // 2, s
+    assert "2b | SNCA" in d.info["strata_folded_into_train"]
+    assert {"1 | RBD", "2a | Sporadic PD", "2b | GBA", "Not NSD | Sporadic PD"} <= set(strata)
