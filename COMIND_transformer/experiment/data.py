@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+from sklearn.model_selection import KFold, StratifiedKFold
 
 Z_OUTLIER_SD = 5.0
 
@@ -16,6 +17,7 @@ class Dataset:
 
     ``extra_val`` holds additional held-out sets by name (e.g. ADNI CN A+).
     ``info`` holds aggregate counts only (no subject IDs), safe for manifests.
+    ``cv_strata`` (one label per training subject) makes the CV folds stratified.
     """
     x_train: List[Dict[str, Any]]
     x_val: List[Dict[str, Any]]
@@ -24,10 +26,19 @@ class Dataset:
     groups: Dict[str, np.ndarray]  # "imaging" / "clinical" biomarker indices
     extra_val: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
     info: Dict[str, Any] = field(default_factory=dict)
+    cv_strata: Optional[np.ndarray] = None
 
     @property
     def n_rows_train(self) -> int:
         return int(sum(len(p["dt"]) for p in self.x_train))
+
+
+def cv_splits(data: Dataset, n_folds: int, seed: int) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """CV folds over ``data.x_train``: stratified on ``data.cv_strata`` when the loader sets it."""
+    if data.cv_strata is None:
+        return list(KFold(n_folds, shuffle=True, random_state=seed).split(data.x_train))
+    strata = np.asarray(data.cv_strata)
+    return list(StratifiedKFold(n_folds, shuffle=True, random_state=seed).split(np.zeros(len(strata)), strata))
 
 
 def biomarker_groups(x_cols: Sequence[str], clinical_cols: Sequence[str]) -> Dict[str, np.ndarray]:
@@ -61,6 +72,7 @@ def clinical_to_z(
     time_col: str,
     columns: Dict[str, Tuple[str, float]],
     train_ids: Sequence[Any],
+    centers: Optional[Dict[str, float]] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """PLACEHOLDER clinical z-score until the Gaussianized score replaces it.
 
@@ -68,6 +80,10 @@ def clinical_to_z(
     so worse is positive, then z-scored against the training subjects' first
     finite visit. Clinical z = 0 is the training-patient mean, not a healthy
     reference like imaging z = 0.
+
+    ``centers`` (output column -> mean on the raw scale, e.g. the healthy-control
+    mean) replaces the training mean, so z = 0 is that reference; the SD is still
+    the training subjects' first visits.
     """
     df = df.copy()
     train_set = set(map(str, train_ids))
@@ -80,10 +96,13 @@ def clinical_to_z(
         if len(first) < 2:
             raise RuntimeError(f"clinical_to_z: < 2 training first visits for {col}")
         mu, sd = float(first.mean()), float(first.std(ddof=0))
+        if centers is not None:
+            mu = sign * float(centers[col])
         if not np.isfinite(sd) or sd <= 0:
             raise RuntimeError(f"clinical_to_z: non-positive SD for {col}")
         df[col] = (raw.to_numpy(dtype=float) - mu) / sd
-        info[col] = {"sign": sign, "mean": mu, "sd": sd, "n_ref": int(len(first))}
+        info[col] = {"sign": sign, "mean": mu, "sd": sd, "n_ref": int(len(first)),
+                     "center": "reference" if centers is not None else "train"}
     return df, info
 
 

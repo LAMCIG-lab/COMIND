@@ -26,18 +26,18 @@ from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend, JournalFileOpenLock
 from optuna.trial import TrialState
 from sklearn.base import clone
-from sklearn.model_selection import KFold, cross_validate
+from sklearn.model_selection import cross_validate
 
 from ..subtyping_em_transformer import SubtypingEM
-from . import adni, ppmi
+from . import adni, ppmi, ppmi_pooled
 from .config import ExperimentConfig
-from .data import Dataset, biomarker_weights
+from .data import Dataset, biomarker_weights, cv_splits
 from .diagnostics import (
     fit_summary, forecast_mse, held_out_scores, json_safe, lambda_f_max_report, make_cv_scorer,
 )
 from .manifest import write_manifest
 
-LOADERS = {"adni": adni, "ppmi": ppmi}
+LOADERS = {"adni": adni, "ppmi": ppmi, "ppmi_pooled": ppmi_pooled}
 STALE_SECONDS = 26 * 3600
 JOURNAL_RETRIES = 30
 
@@ -112,7 +112,7 @@ def make_objective(cfg: ExperimentConfig, data: Dataset, base: SubtypingEM, tria
         if cfg.uses_cv:
             # Same seed and same x_train for every Z, so every Z study sees the same folds,
             # which the ordered Tukey test (scripts/select_z.py) needs.
-            splits = list(KFold(cfg.cv_folds, shuffle=True, random_state=cfg.seed).split(data.x_train))
+            splits = cv_splits(data, cfg.cv_folds, cfg.seed)
             cv = cross_validate(clone(est).set_params(n_init=1), data.x_train, cv=splits,
                                 scoring=scorer, error_score="raise", return_estimator=cvic)
             for key, folds in cv.items():
