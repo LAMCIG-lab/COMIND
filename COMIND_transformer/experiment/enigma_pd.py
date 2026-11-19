@@ -318,8 +318,13 @@ def site_split(df: pd.DataFrame, val_sites: Sequence[str]) -> tuple:
 def load(data_csv: str, connectome: str, *, t_max: float = 40.0, seed: int = 75,
          sites: Sequence[str] = SITES, state: str = "either", split_seed: int = 75,
          missing: str = "mask", split: str = "nsd", val_sites: Sequence[str] = (NSD_SITE,),
-         train_subgroups: Sequence[str] = ("Hyposmia",)) -> Dataset:
-    """``data_csv`` is the DPMoSt base directory holding the ``analysis_<site>/`` folders."""
+         train_subgroups: Sequence[str] = ("Hyposmia",),
+         exclude_subgroups: Sequence[str] = ()) -> Dataset:
+    """``data_csv`` is the DPMoSt base directory holding the ``analysis_<site>/`` folders.
+
+    ``exclude_subgroups``: subjects with any visit in one of these ``subgroup`` labels (e.g. Hyposmia) are
+    dropped before anything else (split, clinical z reference, fit): they are in neither train nor val.
+    """
     if missing != "mask":
         raise ValueError("enigma_pd supports missing='mask' only")
     if not os.path.isdir(data_csv):
@@ -329,6 +334,12 @@ def load(data_csv: str, connectome: str, *, t_max: float = 40.0, seed: int = 75,
         raise ValueError(f"connectome labels must be the {len(CONNECTED_IMAGING)} ENIGMA *{SUFFIX} regions")
 
     df, meta = read_sites(data_csv, sites, state)
+    if exclude_subgroups:
+        drop = set(map(str, exclude_subgroups))
+        bad = set(df.loc[df["GENETIC"].astype(str).str.strip().isin(drop), ID_COL])
+        meta["excluded_subgroups"] = sorted(drop)
+        meta["n_subjects_excluded_by_subgroup"] = int(len(bad))
+        df = df[~df[ID_COL].isin(bad)].reset_index(drop=True)
     df[TIME_COL] = df[TIME_COL] - df.groupby(ID_COL)[TIME_COL].transform("min")
     df = df.sort_values([ID_COL, TIME_COL]).reset_index(drop=True)
     df["MoCA__raw"] = -df["MoCA"]

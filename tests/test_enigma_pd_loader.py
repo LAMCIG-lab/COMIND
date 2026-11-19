@@ -158,8 +158,7 @@ def test_load_extra_matches_the_fitted_dataset(fake, tmp_path_factory):
         assert list(q["GENETIC"]) == list(p["GENETIC"])
 
 
-def test_ppmi_strat_split_pd_plus_prodromal(tmp_path):
-    """ppmi_pd + ppmi_prodromal sites; 50 / 50 on NSD x subgroup; Hyposmia, unlabelled and singletons train."""
+def _ppmi_strat_fixture(tmp_path):
     rng = np.random.default_rng(1)
     os.makedirs(tmp_path / "analysis_ppmi")
     pd_ = _site_frame("ppmi", rng, n_subj=24)
@@ -178,8 +177,15 @@ def test_ppmi_strat_split_pd_plus_prodromal(tmp_path):
         _site_frame(site, rng).to_csv(tmp_path / f"analysis_{site}" / f"data_{site}_pd.csv", index=False)
     labels = E.CONNECTED_IMAGING
     pd.DataFrame(rng.uniform(0, 1, (82, 82)), index=labels, columns=labels).to_csv(tmp_path / "K.csv")
-    d = E.load(str(tmp_path), str(tmp_path / "K.csv"), split="ppmi_strat",
-               sites=("ppmi_pd", "ppmi_prodromal", "singapore", "stanford", "oxford"))
+
+
+STRAT_SITES = ("ppmi_pd", "ppmi_prodromal", "singapore", "stanford", "oxford")
+
+
+def test_ppmi_strat_split_pd_plus_prodromal(tmp_path):
+    """ppmi_pd + ppmi_prodromal sites; 50 / 50 on NSD x subgroup; Hyposmia, unlabelled and singletons train."""
+    _ppmi_strat_fixture(tmp_path)
+    d = E.load(str(tmp_path), str(tmp_path / "K.csv"), split="ppmi_strat", sites=STRAT_SITES)
     val = {str(p["id"]): p for p in d.x_val}
     sites = {p["SITE"][0] for p in d.x_val}
     assert sites == {"ppmi_pd", "ppmi_prodromal"}
@@ -192,3 +198,17 @@ def test_ppmi_strat_split_pd_plus_prodromal(tmp_path):
         assert c["val"] == c["total"] // 2 or c["val"] == (c["total"] + 1) // 2, s
     assert "2b | SNCA" in d.info["strata_folded_into_train"]
     assert {"1 | RBD", "2a | Sporadic PD", "2b | GBA", "Not NSD | Sporadic PD"} <= set(strata)
+
+
+def test_exclude_subgroups_drops_hyposmia_everywhere(tmp_path):
+    """exclude_subgroups=[Hyposmia]: those subjects are in neither train nor val, nor the clinical z reference."""
+    _ppmi_strat_fixture(tmp_path)
+    kw = dict(split="ppmi_strat", sites=STRAT_SITES)
+    full = E.load(str(tmp_path), str(tmp_path / "K.csv"), **kw)
+    d = E.load(str(tmp_path), str(tmp_path / "K.csv"), train_subgroups=(), exclude_subgroups=("Hyposmia",), **kw)
+    labels = [E._first_label(p, "GENETIC") for p in d.x_train + d.x_val]
+    assert "Hyposmia" not in labels
+    assert d.info["prepare"]["n_subjects_excluded_by_subgroup"] == 10
+    assert len(d.x_train) + len(d.x_val) == len(full.x_train) + len(full.x_val) - 10
+    assert not any(k.endswith("| Hyposmia") for k in d.info["strata (NSD | subgroup)"])
+    assert d.info["clinical_z"] != full.info["clinical_z"]   # reference recomputed without them
