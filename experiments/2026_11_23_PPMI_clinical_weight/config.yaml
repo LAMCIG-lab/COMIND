@@ -1,0 +1,56 @@
+# 2026_11_23 PPMI pooled PD + prodromal, Z = 3: does a larger clinical weight make disease time
+# track clinical stage?  Same data, split, folds, seed, estimator settings and search space as
+# 2026_11_17_PPMI_pooled_cvic (zsym, W0) and 2026_11_19_PPMI_pooled_cvic_scale (scale, W0); only
+# obs_model and clinical_weight_share change. clinical_weight_share s gives each of the 3 clinical
+# biomarkers weight s/(1-s) * 82/3 (W25: 9.1, W50: 27.3; W0 = 1, i.e. clinical ~3.5% of the loss).
+# W0 references: 2026_11_17_PPMI_pooled_cvic/W0/k3 and 2026_11_19_PPMI_pooled_cvic_scale/W0/k3.
+#   python scripts/submit_arms.py <this file> --n-subtypes 1 2 3 4 5 --workers 3 5 8 10 10
+# Arms {obs}_W{w}_t{T}: t_max 30 / 60 sweep at W0 / W25 / W50; arms without _t are t_max 40.
+dataset: ppmi_pooled
+data_csv: $COMIND_DATA/ppmi/z_score
+connectome: $COMIND_DATA/iit_connectivity_matrix/connectome_experiment_10_19_2026/K_82_log_knn8_row.csv
+n_subtypes: 3
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0
+  s_upper: 3.0
+  init_scalar_k_cap: 0.02
+  scalar_K_center: 0.25
+n_init: 2
+objective: cv_lse
+cv_folds: 3
+cvic: true
+polish_f: true
+search_space:
+  lambda_f: [1.0e-2, 1.0e6, true]
+  lambda_kappa: [1.0e-2, 1.0e4, true]
+  lambda_scalar: [1.0e-2, 1.0e3, true]
+  lambda_jsd: [1.0e-1, 1.0e3, true]
+n_trials: 30
+n_startup_trials: 10
+worker_hours: 71.5
+arms:
+  zsym_W25: {clinical_weight_share: 0.25}
+  zsym_W50: {clinical_weight_share: 0.5}
+  scale_W25: {clinical_weight_share: 0.25, estimator: {obs_model: scale}}
+  scale_W50: {clinical_weight_share: 0.5, estimator: {obs_model: scale}}
+  # t_max sweep (40 is the default above and in both W0 reference studies); everything else equal
+  zsym_W0_t30: {estimator: {t_max: 30.0}}
+  zsym_W25_t30: {clinical_weight_share: 0.25, estimator: {t_max: 30.0}}
+  zsym_W50_t30: {clinical_weight_share: 0.50, estimator: {t_max: 30.0}}
+  scale_W0_t30: {estimator: {obs_model: scale, t_max: 30.0}}
+  scale_W25_t30: {clinical_weight_share: 0.25, estimator: {obs_model: scale, t_max: 30.0}}
+  scale_W50_t30: {clinical_weight_share: 0.50, estimator: {obs_model: scale, t_max: 30.0}}
+  zsym_W0_t60: {estimator: {t_max: 60.0}}
+  zsym_W25_t60: {clinical_weight_share: 0.25, estimator: {t_max: 60.0}}
+  zsym_W50_t60: {clinical_weight_share: 0.50, estimator: {t_max: 60.0}}
+  scale_W0_t60: {estimator: {obs_model: scale, t_max: 60.0}}
+  scale_W25_t60: {clinical_weight_share: 0.25, estimator: {obs_model: scale, t_max: 60.0}}
+  scale_W50_t60: {clinical_weight_share: 0.50, estimator: {obs_model: scale, t_max: 60.0}}

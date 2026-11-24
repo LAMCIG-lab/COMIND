@@ -346,6 +346,9 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         init_pattern_cols=None,
         init_scalar_k_cap: float = None,
         inner_ftol: float = None,
+        kappa_mode: str = "per_region",
+        scalar_K_fixed: float = None,
+        f_mask: np.ndarray = None,
     ):
         self.max_iter = max_iter
         self.t_max = t_max
@@ -437,6 +440,13 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         self.init_scalar_k_cap = init_scalar_k_cap
         # JAX globals / cluster-f L-BFGS-B ftol (None = scipy's 2.2e-9); see class doc.
         self.inner_ftol = inner_ftol
+        # Network-role experiments (JAX only; defaults = unchanged model):
+        # kappa_mode "per_region" | "shared" (one kappa for all b) | "off" (kappa = 0);
+        # scalar_K_fixed holds scalar_K at a value; f_mask (B,) bool holds f_b = 0
+        # in every subtype where False.
+        self.kappa_mode = kappa_mode
+        self.scalar_K_fixed = scalar_K_fixed
+        self.f_mask = f_mask
         self._validate_backend()
 
     def _validate_backend(self):
@@ -458,6 +468,18 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 )
         if getattr(self, "biomarker_weights", None) is not None and self.backend != "jax":
             raise ValueError("biomarker_weights requires backend='jax'")
+        kappa_mode = getattr(self, "kappa_mode", "per_region")
+        if kappa_mode not in ("per_region", "shared", "off"):
+            raise ValueError(
+                f"kappa_mode must be 'per_region', 'shared' or 'off', got {kappa_mode!r}"
+            )
+        network_opts = (
+            kappa_mode != "per_region"
+            or getattr(self, "scalar_K_fixed", None) is not None
+            or getattr(self, "f_mask", None) is not None
+        )
+        if network_opts and self.backend != "jax":
+            raise ValueError("kappa_mode / scalar_K_fixed / f_mask require backend='jax'")
         if getattr(self, "init", "given") not in _INITS:
             raise ValueError(f"init must be one of {_INITS}, got {self.init!r}")
         if int(getattr(self, "n_init", 1)) < 1:
@@ -484,6 +506,42 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             b = np.asarray(self.c_bounds, dtype=float)
             b = np.tile(b.reshape(1, 2), (n_biomarkers, 1)) if b.size == 2 else b.reshape(n_biomarkers, 2).copy()
         return b
+
+    def _network_kwargs(self) -> dict:
+        """kappa_mode / scalar_K_fixed for the JAX globals fits."""
+        return dict(
+            kappa_mode=getattr(self, "kappa_mode", "per_region"),
+            scalar_K_fixed=getattr(self, "scalar_K_fixed", None),
+        )
+
+    def _conform_network(self, kappa, scalar_K, cluster_f):
+        """Apply kappa_mode, scalar_K_fixed and f_mask to starting / jittered values."""
+        kappa = np.asarray(kappa, dtype=float).copy()
+        mode = getattr(self, "kappa_mode", "per_region")
+        if mode == "shared":
+            kappa[:] = float(np.mean(kappa))
+        elif mode == "off":
+            kappa[:] = 0.0
+        if getattr(self, "scalar_K_fixed", None) is not None:
+            scalar_K = float(self.scalar_K_fixed)
+        f_mask = getattr(self, "f_mask", None)
+        if f_mask is not None:
+            m = np.asarray(f_mask, dtype=bool).ravel()
+            cluster_f = [np.where(m, np.ravel(f), 0.0) for f in cluster_f]
+        return kappa, scalar_K, cluster_f
+
+    def _network_param_adjust(self, final_kappa) -> int:
+        """BIC count correction: shared kappa is 1 parameter, off is 0, fixed scalar_K is 0."""
+        mode = getattr(self, "kappa_mode", "per_region")
+        k_active = int(np.sum(np.abs(np.ravel(final_kappa)) >= 0.01))
+        adj = 0
+        if mode == "shared":
+            adj += int(k_active > 0) - k_active
+        elif mode == "off":
+            adj -= k_active
+        if getattr(self, "scalar_K_fixed", None) is not None:
+            adj -= 1
+        return adj
 
     def _initial_c(self, n_biomarkers: int) -> np.ndarray:
         if self.initial_c is None:
@@ -1632,6 +1690,8 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         else:
             assignments = rng.integers(0, self.n_subtypes, size=n_patients)
 
+        kappa, scalar_K, cluster_f = self._conform_network(kappa, scalar_K, cluster_f)
+
         beta = flat["initial_beta"]
         c = self._initial_c(n_biomarkers)
         if self.fit_intercept:
@@ -1829,6 +1889,9 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                     size=state["current_kappa"].shape,
                 )
                 state["current_kappa"] = state["current_kappa"] + kappa_noise
+                state["current_kappa"], _, _ = self._conform_network(
+                    state["current_kappa"], state["current_scalar_K"], []
+                )
                 for z in range(self.n_subtypes):
                     f_scale = 1.0 + self.rng.uniform(
                         -self.f_anneal_strength * decay,
@@ -2120,6 +2183,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             ftol=self.inner_ftol,
             obs_weight=flat["obs_weight"],
             packed=packed,
+            **self._network_kwargs(),
         )
 
         return self._em_step_jax_after_globals(state, flat, globals_trajectories)
@@ -2211,6 +2275,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             obs_weight=flat["obs_weight"],
             packed=packed,
             info=f_info,
+            f_mask=getattr(self, "f_mask", None),
         )
         state["f_step_nit"] = int(f_info.get("nit", -1))
         state["f_step_message"] = str(f_info.get("message", ""))
@@ -2299,6 +2364,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             s_lower=flat["s_lower"],
             s_upper=self.s_upper,
             packed=(raw_data, meta),
+            **self._network_kwargs(),
         )
         c = state["current_c"]
         shifted_flat = dict(flat)
@@ -2349,6 +2415,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             s_lower=flat["s_lower"],
             s_upper=self.s_upper,
             packed=(raw_data, meta),
+            **self._network_kwargs(),
         )
         state["current_s_clip"] = s_clip
         state["current_s"] = 2.0 * s_clip
@@ -2468,6 +2535,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             s_mask=getattr(self, "s_mask_", self.s_mask),
         )
         k += self._n_free_c(n_biomarkers)
+        k += self._network_param_adjust(self.final_kappa)
         self.bic_n_params_ = k
         self.bic_ = compute_bic(
             self._sse_per_biomarker,
@@ -2593,6 +2661,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             obs_weight=flat["obs_weight"],
             packed=(packed, meta),
             info=info,
+            f_mask=getattr(self, "f_mask", None),
         )
         F_post = np.stack([np.ravel(f) for f in new_f]).astype(float)
         self.cluster_f = new_f
@@ -2623,6 +2692,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             s_mask=getattr(self, "s_mask_", self.s_mask),
         )
         k += self._n_free_c(flat["n_biomarkers"])
+        k += self._network_param_adjust(self.final_kappa)
         self.bic_n_params_ = k
         self.bic_ = compute_bic(
             self._sse_per_biomarker,

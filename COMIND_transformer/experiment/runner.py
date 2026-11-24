@@ -51,6 +51,17 @@ def build_estimator(cfg: ExperimentConfig, data: Dataset) -> SubtypingEM:
     """Base estimator; trials set the searched penalties on a clone."""
     kw = dict(cfg.estimator)
     kw.setdefault("s_mask", np.ones(len(data.x_cols), dtype=bool))
+    regions = kw.pop("f_free_regions", None)
+    if regions is not None:
+        # f is free only in columns whose name contains one of these substrings
+        # (case-insensitive); non-imaging biomarkers (clinical) always stay free.
+        subs = [str(r).lower() for r in regions]
+        mask = np.array([any(s in c.lower() for s in subs) for c in data.x_cols])
+        clinical = np.setdiff1d(np.arange(len(data.x_cols)), data.groups["imaging"])
+        mask[clinical] = True
+        if not mask[data.groups["imaging"]].any():
+            raise ValueError(f"f_free_regions {regions} match no imaging column")
+        kw["f_mask"] = mask
     return SubtypingEM(
         K=data.K, n_subtypes=cfg.n_subtypes, init="kmeans", n_init=cfg.n_init,
         random_state=cfg.seed, init_pattern_cols=data.groups["imaging"],

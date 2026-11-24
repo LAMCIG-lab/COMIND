@@ -73,6 +73,61 @@ class _Guard:
         return _NONFINITE_LOSS, np.zeros_like(grad)
 
 
+KAPPA_MODES = ("per_region", "shared", "off")
+
+
+class _KappaLayout:
+    """
+    The (kappa, scalar_K) block of a globals L-BFGS-B vector.
+
+    ``kappa_mode``: "per_region" (default) fits one kappa_b >= 0 per biomarker;
+    "shared" fits one kappa used for every biomarker (gradient = sum over b);
+    "off" holds kappa at 0. ``scalar_K_fixed`` (None = free) holds scalar_K at
+    that value with equal bounds. The block is ``n_kappa`` kappa entries then
+    scalar_K.
+    """
+
+    def __init__(self, B, kappa_guess, scalar_K_guess, kappa_mode="per_region",
+                 scalar_K_fixed=None):
+        if kappa_mode not in KAPPA_MODES:
+            raise ValueError(f"kappa_mode must be one of {KAPPA_MODES}, got {kappa_mode!r}")
+        self.B = int(B)
+        self.mode = kappa_mode
+        kg = np.asarray(kappa_guess, dtype=float).ravel()
+        if kappa_mode == "shared":
+            self.n_kappa = 1
+            k_x0 = [float(np.mean(kg))]
+            k_bounds = [(0.0, np.inf)]
+        elif kappa_mode == "off":
+            self.n_kappa = self.B
+            k_x0 = [0.0] * self.B
+            k_bounds = [(0.0, 0.0)] * self.B
+        else:
+            self.n_kappa = self.B
+            k_x0 = kg.tolist()
+            k_bounds = [(0.0, np.inf)] * self.B
+        if scalar_K_fixed is None:
+            sk_x0, sk_bounds = float(scalar_K_guess), (0.0, np.inf)
+        else:
+            v = float(scalar_K_fixed)
+            sk_x0, sk_bounds = v, (v, v)
+        self.x0 = np.asarray(k_x0 + [sk_x0], dtype=float)
+        self.bounds = k_bounds + [sk_bounds]
+        self.size = self.n_kappa + 1
+
+    def unpack(self, block):
+        """``(kappa (B,), scalar_K)`` from the block."""
+        k = np.asarray(block[: self.n_kappa], dtype=float)
+        kappa = np.full(self.B, float(k[0])) if self.mode == "shared" else k.copy()
+        return kappa, float(block[self.n_kappa])
+
+    def grad(self, gk, gK):
+        """Block gradient from the per-biomarker kappa gradient and the scalar_K one."""
+        gk = np.asarray(gk, dtype=np.float64).ravel()
+        gk = np.array([gk.sum()]) if self.mode == "shared" else gk
+        return np.concatenate([gk, np.atleast_1d(np.asarray(gK, dtype=np.float64))])
+
+
 def _lbfgs_options(
     strict_tol: bool, base: Optional[dict] = None, ftol: Optional[float] = None
 ) -> Optional[dict]:
@@ -225,9 +280,13 @@ def fit_theta_globals_jax(
     *,
     packed: Optional[tuple] = None,
     info: Optional[dict] = None,
+    kappa_mode: str = "per_region",
+    scalar_K_fixed: Optional[float] = None,
 ) -> tuple:
     """
     JAX version of ``fit_theta_globals``: fit (s, kappa, scalar_K) with exact gradients.
+
+    ``kappa_mode`` / ``scalar_K_fixed``: see ``_KappaLayout`` (defaults = unchanged fit).
 
     Parameters
     ----------
@@ -275,16 +334,14 @@ def fit_theta_globals_jax(
             )
     s_guess[~s_mask_bool] = 1.0
 
-    x0 = np.concatenate(
-        [s_guess, np.asarray(kappa_guess, dtype=float).ravel(), [float(scalar_K_guess)]]
-    )
+    lay = _KappaLayout(n_biomarkers, kappa_guess, scalar_K_guess, kappa_mode, scalar_K_fixed)
+    x0 = np.concatenate([s_guess, lay.x0])
     bounds = (
         [
             tuple(b) if free else (1.0, 1.0)
             for b, free in zip(_s_bounds(s_lower, n_biomarkers, s_upper).tolist(), s_mask_bool)
         ]
-        + [(0.0, np.inf)] * n_biomarkers
-        + [(0.0, np.inf)]
+        + lay.bounds
     )
 
     F = jc.f64(_stack_f(cluster_f))
@@ -302,10 +359,11 @@ def fit_theta_globals_jax(
     B = n_biomarkers
 
     def objective(params):
+        kappa_v, sK = lay.unpack(params[B:])
         loss, (gs, gk, gK) = jc._globals_vg(
             jc.f64(params[:B]),
-            jc.f64(params[B:2 * B]),
-            jc.f64(params[-1]),
+            jc.f64(kappa_v),
+            jc.f64(sK),
             F,
             beta_full,
             assign_full,
@@ -316,9 +374,7 @@ def fit_theta_globals_jax(
             n_steps=n_steps,
             s_free=s_free,
         )
-        grad = np.concatenate(
-            [np.asarray(gs), np.asarray(gk), np.atleast_1d(np.asarray(gK))]
-        ).astype(np.float64)
+        grad = np.concatenate([np.asarray(gs, dtype=np.float64), lay.grad(gk, gK)])
         return guard.check(float(loss), grad)
 
     result = minimize(
@@ -332,8 +388,7 @@ def fit_theta_globals_jax(
 
     s_fit = np.asarray(result.x[:B], dtype=float).copy()
     s_fit[~s_mask_bool] = 1.0
-    kappa_fit = np.asarray(result.x[B:2 * B], dtype=float).copy()
-    scalar_K_fit = float(result.x[-1])
+    kappa_fit, scalar_K_fit = lay.unpack(result.x[B:])
 
     traj = jc._traj_jit(
         F, jc.f64(kappa_fit), jc.f64(scalar_K_fit), K_j, h, n_steps=n_steps
@@ -373,6 +428,8 @@ def fit_theta_globals_intercept_jax(
     *,
     packed: Optional[tuple] = None,
     info: Optional[dict] = None,
+    kappa_mode: str = "per_region",
+    scalar_K_fixed: Optional[float] = None,
 ) -> tuple:
     """
     ``fit_theta_globals_jax`` plus a per-biomarker intercept ``c``.
@@ -411,16 +468,15 @@ def fit_theta_globals_intercept_jax(
     c_guess = np.clip(c_guess, c_bounds[:, 0], c_bounds[:, 1])
     c_center = np.zeros(B) if c_center is None else np.asarray(c_center, dtype=float).ravel()
 
-    x0 = np.concatenate([
-        s_guess, np.asarray(kappa_guess, dtype=float).ravel(), [float(scalar_K_guess)], c_guess,
-    ])
+    lay = _KappaLayout(B, kappa_guess, scalar_K_guess, kappa_mode, scalar_K_fixed)
+    nb = B + lay.size  # start of c
+    x0 = np.concatenate([s_guess, lay.x0, c_guess])
     bounds = (
         [
             tuple(b) if free else (1.0, 1.0)
             for b, free in zip(_s_bounds(s_lower, n_biomarkers, s_upper).tolist(), s_mask_bool)
         ]
-        + [(0.0, np.inf)] * B
-        + [(0.0, np.inf)]
+        + lay.bounds
         + [(float(lo), float(hi)) for lo, hi in c_bounds]
     )
 
@@ -439,11 +495,12 @@ def fit_theta_globals_intercept_jax(
     guard = _Guard("fit_theta_globals_intercept_jax")
 
     def objective(params):
+        kappa_v, sK = lay.unpack(params[B:nb])
         loss, (gs, gk, gK, gc) = jc._globals_c_vg(
             jc.f64(params[:B]),
-            jc.f64(params[B:2 * B]),
-            jc.f64(params[2 * B]),
-            jc.f64(params[2 * B + 1:]),
+            jc.f64(kappa_v),
+            jc.f64(sK),
+            jc.f64(params[nb:]),
             F,
             beta_full,
             assign_full,
@@ -455,9 +512,9 @@ def fit_theta_globals_intercept_jax(
             n_steps=n_steps,
             s_free=s_free,
         )
-        grad = np.concatenate(
-            [np.asarray(gs), np.asarray(gk), np.atleast_1d(np.asarray(gK)), np.asarray(gc)]
-        ).astype(np.float64)
+        grad = np.concatenate([
+            np.asarray(gs, dtype=np.float64), lay.grad(gk, gK), np.asarray(gc, dtype=np.float64),
+        ])
         return guard.check(float(loss), grad)
 
     result = minimize(
@@ -466,9 +523,8 @@ def fit_theta_globals_intercept_jax(
     )
     s_fit = np.asarray(result.x[:B], dtype=float).copy()
     s_fit[~s_mask_bool] = 1.0
-    kappa_fit = np.asarray(result.x[B:2 * B], dtype=float).copy()
-    scalar_K_fit = float(result.x[2 * B])
-    c_fit = np.asarray(result.x[2 * B + 1:], dtype=float).copy()
+    kappa_fit, scalar_K_fit = lay.unpack(result.x[B:nb])
+    c_fit = np.asarray(result.x[nb:], dtype=float).copy()
 
     traj = jc._traj_jit(F, jc.f64(kappa_fit), jc.f64(scalar_K_fit), K_j, h, n_steps=n_steps)
     if info is not None:
@@ -502,6 +558,8 @@ def fit_theta_globals_zsym_jax(
     *,
     packed: Optional[tuple] = None,
     info: Optional[dict] = None,
+    kappa_mode: str = "per_region",
+    scalar_K_fixed: Optional[float] = None,
 ) -> tuple:
     """
     Globals step of the symmetric clipping model (``jax_core.globals_loss_zsym``).
@@ -527,16 +585,14 @@ def fit_theta_globals_zsym_jax(
     s_mask_bool = resolve_s_mask(B, fit_s, s_mask)
     s_guess = np.asarray(s_guess, dtype=float).ravel().copy()
     s_guess[~s_mask_bool] = 1.0
-    x0 = np.concatenate(
-        [s_guess, np.asarray(kappa_guess, dtype=float).ravel(), [float(scalar_K_guess)]]
-    )
+    lay = _KappaLayout(B, kappa_guess, scalar_K_guess, kappa_mode, scalar_K_fixed)
+    x0 = np.concatenate([s_guess, lay.x0])
     bounds = (
         [
             tuple(b) if free else (1.0, 1.0)
             for b, free in zip(_s_bounds(s_lower, B, s_upper).tolist(), s_mask_bool)
         ]
-        + [(0.0, np.inf)] * B
-        + [(0.0, np.inf)]
+        + lay.bounds
     )
 
     F = jc.f64(_stack_f(cluster_f))
@@ -553,10 +609,11 @@ def fit_theta_globals_zsym_jax(
     guard = _Guard("fit_theta_globals_zsym_jax")
 
     def objective(params):
+        kappa_v, sK = lay.unpack(params[B:])
         loss, (gs, gk, gK) = jc._globals_zsym_vg(
             jc.f64(params[:B]),
-            jc.f64(params[B:2 * B]),
-            jc.f64(params[-1]),
+            jc.f64(kappa_v),
+            jc.f64(sK),
             F,
             beta_full,
             assign_full,
@@ -568,9 +625,7 @@ def fit_theta_globals_zsym_jax(
             n_steps=n_steps,
             s_free=s_free,
         )
-        grad = np.concatenate(
-            [np.asarray(gs), np.asarray(gk), np.atleast_1d(np.asarray(gK))]
-        ).astype(np.float64)
+        grad = np.concatenate([np.asarray(gs, dtype=np.float64), lay.grad(gk, gK)])
         return guard.check(float(loss), grad)
 
     result = minimize(
@@ -579,8 +634,7 @@ def fit_theta_globals_zsym_jax(
     )
     s_fit = np.asarray(result.x[:B], dtype=float).copy()
     s_fit[~s_mask_bool] = 1.0
-    kappa_fit = np.asarray(result.x[B:2 * B], dtype=float).copy()
-    scalar_K_fit = float(result.x[-1])
+    kappa_fit, scalar_K_fit = lay.unpack(result.x[B:])
 
     traj = jc._traj_jit(F, jc.f64(kappa_fit), jc.f64(scalar_K_fit), K_j, h, n_steps=n_steps)
     if info is not None:
@@ -608,9 +662,13 @@ def fit_theta_cluster_all_jax(
     obs_weight: np.ndarray = None,
     packed: Optional[tuple] = None,
     info: Optional[dict] = None,
+    f_mask: Optional[np.ndarray] = None,
 ) -> List[np.ndarray]:
     """
     Fit every subtype's forcing ``f_z`` jointly (separable; see ``jax_core.cluster_loss``).
+
+    ``f_mask`` (B,) bool, optional: False entries are held at f = 0 in every
+    non-empty subtype (bounds (0, 0)). None = every entry free (unchanged fit).
 
     Parameters
     ----------
@@ -656,13 +714,20 @@ def fit_theta_cluster_all_jax(
     Z = F0.shape[0]
     assignments = np.asarray(assignments)
     empty = np.array([not np.any(assignments == z) for z in range(Z)])
+    free_b = (np.ones(n_biomarkers, dtype=bool) if f_mask is None
+              else np.asarray(f_mask, dtype=bool).ravel())
+    if free_b.shape != (n_biomarkers,):
+        raise ValueError(f"f_mask must have shape ({n_biomarkers},), got {free_b.shape}")
+    if f_mask is not None:
+        F0 = F0.copy()
+        F0[np.ix_(~empty, ~free_b)] = 0.0
 
     bounds = []
     for z in range(Z):
         if empty[z]:
             bounds.extend((float(v), float(v)) for v in F0[z])
         else:
-            bounds.extend([(0.0, np.inf)] * n_biomarkers)
+            bounds.extend((0.0, np.inf) if fb else (0.0, 0.0) for fb in free_b)
 
     if kappa is None:
         kappa = np.zeros(n_biomarkers)
