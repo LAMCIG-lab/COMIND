@@ -41,16 +41,18 @@ EXP = os.path.join(ROOT, "experiments", EXP_NAME)
 COMIND_DATA = os.environ.get("COMIND_DATA", "/home/dsemchin/data")
 OUT = args.out or (f"{EXP}/analyze_results.ipynb" if ARM == "W0" else f"{EXP}/analyze_results_{ARM}.ipynb")
 CFG = yaml.safe_load(open(f"{EXP}/config.yaml"))
+COMPOSITE = CFG.get("data", {}).get("biomarkers", "regional") == "composite"   # 14 bilateral composites
+NO_CLIN = not CFG.get("data", {}).get("include_clinical", True)
 S_LO, S_HI = float(CFG["estimator"]["s_lower_value"]), float(CFG["estimator"]["s_upper"])
 S_MID = 0.5 * (S_LO + S_HI)
 N_TRIALS_TEXT = ("80 trials per Z, extended overnight to 200" if "s2to4" in EXP_NAME and DS != "ENIGMAPD"
                  else f"{int(CFG['n_trials'])} trials per Z")
-N_CLIN = {"ADNI": 2, "PPMI": 3, "ENIGMAPD": 3}[DS]
-N_IMG = {"ADNI": 82, "PPMI": 82, "ENIGMAPD": 84}[DS]
+N_CLIN = 0 if NO_CLIN else {"ADNI": 2, "PPMI": 3, "ENIGMAPD": 3}[DS]
+N_IMG = 14 if COMPOSITE else {"ADNI": 82, "PPMI": 82, "ENIGMAPD": 84}[DS]
 WEIGHTS = {
     "W0": "**Weights (W0):** every biomarker counts equally in the loss.",
     "W50": f"**Weights (W50):** the {N_CLIN} clinical scores together carry half of the loss, so each one weighs "
-           f"{N_IMG / N_CLIN:.1f}x an imaging region. CV LSE and val LSE below are weighted (the fitted loss); "
+           f"{N_IMG / max(N_CLIN, 1):.1f}x an imaging region. CV LSE and val LSE below are weighted (the fitted loss); "
            "the unweighted val LSE is shown next to them. CVIC does not use the weights.",
 }[ARM]
 COHORT = {
@@ -74,7 +76,12 @@ INPUTS = {
     "ADNI": "imaging = flipped W-scores (|z| > 5 masked); MoCA / ADAS13 = placeholder z vs training first visits.",
     "PPMI": "imaging = flipped normative z (`*_Z_predict`, |z| > 5 masked); MoCA / TD / PIGD = placeholder z "
             "vs training first visits.",
-    "ENIGMAPD": "imaging = flipped ENIGMA normative z (`*_Z_predict`, |z| > 5 masked; lateral ventricles kept "
+    "ENIGMAPD": ("imaging = 14 bilateral composites (area-weighted lobe means of the ENIGMA normative z, L / R "
+                 "averaged; not re-standardised, so SD < 1; `scripts/build_enigma_composites.py`), flipped, "
+                 "lateral ventricles disconnected; 13-node IIT connectome"
+                 + ("; no clinical biomarkers (MoCA / TD / PIGD kept as metadata only)." if NO_CLIN else
+                    "; MoCA / TD_mean / PIGD_mean = placeholder z vs training first visits.")) if COMPOSITE else
+                "imaging = flipped ENIGMA normative z (`*_Z_predict`, |z| > 5 masked; lateral ventricles kept "
                 "unflipped as disconnected nodes); MoCA / TD_mean / PIGD_mean = placeholder z vs training first visits.",
 }[DS]
 CLINICAL = {"ADNI": '["MOCA", "ADAS13"]', "PPMI": '["MCATOT", "TD_score", "PIGD_score"]',
@@ -277,8 +284,8 @@ def describe(a, name):
 
 
 table = pd.DataFrame([describe(F[k], f"f subtype {k + 1}") for k in range(Z)]
-                     + [describe(kappa, "kappa"), describe(s_par[img_idx], "s imaging"),
-                        describe(s_par[clin_idx], "s clinical")]).T
+                     + [describe(kappa, "kappa"), describe(s_par[img_idx], "s imaging")]
+                     + ([describe(s_par[clin_idx], "s clinical")] if len(clin_idx) else [])).T
 print(f"scalar_K = {float(est.final_scalar_K):.4g}")
 display(table.round(4))
 
@@ -330,7 +337,7 @@ colors = [plt.cm.tab10(k % 10) for k in range(Z)]
 def clean(name):
     if name in CLINICAL:
         return name
-    name = name.removesuffix("_wscore").removesuffix("_Z_predict")
+    name = name.removesuffix("_wscore").removesuffix("_Z_predict").removesuffix("_comp")
     for side, pre in (("L", "ctx-lh-"), ("R", "ctx-rh-"), ("L", "lh_"), ("R", "rh_")):
         if name.startswith(pre):
             return f"{side} " + name[len(pre):].removesuffix("_z").replace("-", " ").replace("_", " ")
@@ -427,9 +434,10 @@ spaghetti("train", top, "Train: top regions")
 ''')
 
 code('''
-clin_cols = [names.index(c) for c in CLINICAL]
-spaghetti("val", clin_cols, "Holdout: clinical (placeholder z, ODE space)")
-spaghetti("train", clin_cols, "Train: clinical (placeholder z, ODE space)")
+clin_cols = [names.index(c) for c in CLINICAL if c in names]   # empty when clinical scores are not biomarkers
+if clin_cols:
+    spaghetti("val", clin_cols, "Holdout: clinical (placeholder z, ODE space)")
+    spaghetti("train", clin_cols, "Train: clinical (placeholder z, ODE space)")
 ''')
 
 md("### Regions by fitted s (ODE space)")
@@ -521,8 +529,9 @@ spaghetti_raw("train", top, "Train: top regions")
 ''')
 
 code('''
-spaghetti_raw("val", clin_cols, "Holdout: clinical (placeholder z)")
-spaghetti_raw("train", clin_cols, "Train: clinical (placeholder z)")
+if clin_cols:
+    spaghetti_raw("val", clin_cols, "Holdout: clinical (placeholder z)")
+    spaghetti_raw("train", clin_cols, "Train: clinical (placeholder z)")
 ''')
 
 code('''
@@ -1393,6 +1402,7 @@ plt.show()
 ''')
 P1 = len(cells)
 
+BRAIN0 = len(cells)
 md("## Brain maps: forcing terms and biomarker progression\n\n"
    "`scripts/export_brain_data.py` writes this trial's model curves (model output only, no subject data) to "
    "`<experiment>/brain_maps/<arm>_Z<Z>_trial<T>/`; `scripts/plot_forcing_brains.py` draws each subtype's cortical "
@@ -1428,6 +1438,10 @@ movie = os.path.join(FIG_DIR, f"{tag}_progression.mp4")
 print("progression movie (t = 0 -> t_max; run on a compute node, a few minutes):")
 print(f"python {os.path.join(SCRIPTS, 'plot_forcing_brains.py')} movie {BRAIN_DIR} --out {movie} --t-start 0")
 ''')
+
+
+if COMPOSITE:   # brain maps need the 82 Desikan-Killiany regions
+    cells = cells[:BRAIN0]
 
 
 def to_lines(s):

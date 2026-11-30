@@ -212,3 +212,49 @@ def test_exclude_subgroups_drops_hyposmia_everywhere(tmp_path):
     assert len(d.x_train) + len(d.x_val) == len(full.x_train) + len(full.x_val) - 10
     assert not any(k.endswith("| Hyposmia") for k in d.info["strata (NSD | subgroup)"])
     assert d.info["clinical_z"] != full.info["clinical_z"]   # reference recomputed without them
+
+
+def _composite_fixture(tmp_path):
+    """Strat fixture + composite files built by scripts/build_enigma_composites.py + a 13-node K."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "bec", os.path.join(os.path.dirname(__file__), "..", "scripts", "build_enigma_composites.py"))
+    bec = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bec)
+    _ppmi_strat_fixture(tmp_path)
+    comp_dir = tmp_path / "composite"
+    os.makedirs(comp_dir)
+    for site, rel in bec.SITE_FILES.items():
+        d = pd.read_csv(tmp_path / rel)
+        with np.errstate(all="ignore"):
+            comp, z, _ = bec.composites(d)
+        pd.concat([d[["participant_id", "session_id", "time"]], z, comp], axis=1).to_csv(
+            comp_dir / f"data_{site}_z.csv", index=False)
+    nodes = E.COMPOSITE_CONNECTED
+    pd.DataFrame(np.full((13, 13), 1.0 / 12) - np.eye(13) / 12, index=nodes, columns=nodes).to_csv(tmp_path / "K13.csv")
+    return comp_dir, bec
+
+
+@pytest.mark.parametrize("clin", [True, False])
+def test_composite_biomarkers(tmp_path, clin):
+    """biomarkers='composite': 14 composites (+ clinical if asked), values = flipped composite, same split."""
+    comp_dir, bec = _composite_fixture(tmp_path)
+    kw = dict(split="ppmi_strat", sites=STRAT_SITES, train_subgroups=(), exclude_subgroups=("Hyposmia",))
+    d = E.load(str(tmp_path), str(tmp_path / "K13.csv"), biomarkers="composite", include_clinical=clin,
+               composite_dir=str(comp_dir), **kw)
+    want = E.COMPOSITE_CONNECTED + E.COMPOSITE_VENTRICLES + (E.CLINICAL_COLS if clin else [])
+    assert d.x_cols == want and d.K.shape == (len(want), len(want))
+    assert len(d.groups["clinical"]) == (3 if clin else 0)
+    # same subjects and split as the regional load
+    reg = E.load(str(tmp_path), str(tmp_path / "K.csv"), **kw)
+    assert sorted(str(p["id"]) for p in d.x_val) == sorted(str(p["id"]) for p in reg.x_val)
+    # values: model input = -composite (ventricles unflipped), on the subject's first visit
+    raw = pd.read_csv(comp_dir / "data_ppmi_pd_z.csv")
+    p = d.x_val[0] if str(d.x_val[0]["id"]).startswith("3") else next(q for q in d.x_val if str(q["id"]).startswith("3"))
+    row = raw[(raw.participant_id.astype(str) == str(p["id"]))].sort_values("time").iloc[0]
+    x0 = np.asarray(p["X_obs"], float)[np.argmin(p["dt"])]
+    for j, c in enumerate(E.COMPOSITE_CONNECTED + E.COMPOSITE_VENTRICLES):
+        sign = 1.0 if "ventricle" in c else -1.0
+        assert np.isclose(x0[j], sign * row[c]), c
+    if not clin:   # no clinical-only visits survive
+        assert all(np.isfinite(np.asarray(q["X_obs"], float)).any(axis=1).all() for q in d.x_train + d.x_val)

@@ -91,6 +91,35 @@ VENTRICLES = [f"{s}-Lateral-Ventricle{SUFFIX}" for s in ("Left", "Right")]
 IMAGING = CONNECTED_IMAGING + VENTRICLES
 X_COLS = IMAGING + CLINICAL_COLS
 
+# 14 bilateral composites (SuStaIn-style, Shawa et al. 2025), from scripts/build_enigma_composites.py:
+# area-weighted lobe means of the regional z, then L / R averaged. Not re-standardised against controls.
+COMPOSITE_CONNECTED = [f"{k}_comp" for k in ("frontal", "parietal", "temporal", "occipital", "cingulate",
+                                              "insula", "putamen", "caudate", "thalamus", "pallidum",
+                                              "hippocampus", "amygdala", "accumbens")]
+COMPOSITE_VENTRICLES = ["lateral-ventricle_comp"]
+
+
+class Schema:
+    """Which columns are the model's biomarkers: imaging (connected + ventricles) and clinical."""
+
+    def __init__(self, connected: Sequence[str], ventricles: Sequence[str], clinical: Sequence[str]):
+        self.connected, self.ventricles, self.clinical = list(connected), list(ventricles), list(clinical)
+        self.imaging = self.connected + self.ventricles
+        self.x_cols = self.imaging + self.clinical
+
+
+REGIONAL = Schema(CONNECTED_IMAGING, VENTRICLES, CLINICAL_COLS)
+
+
+def schema_for(biomarkers: str = "regional", include_clinical: bool = True) -> Schema:
+    if biomarkers == "regional":
+        conn, vent = CONNECTED_IMAGING, VENTRICLES
+    elif biomarkers == "composite":
+        conn, vent = COMPOSITE_CONNECTED, COMPOSITE_VENTRICLES
+    else:
+        raise ValueError(f"biomarkers must be 'regional' or 'composite', got {biomarkers!r}")
+    return Schema(conn, vent, CLINICAL_COLS if include_clinical else [])
+
 
 # ---------------------------------------------------------------- prepare_data port
 def parse_nsd_stage(val) -> Optional[int]:
@@ -130,12 +159,12 @@ def select_state(d: pd.DataFrame, state: str) -> pd.DataFrame:
     return d
 
 
-def mask_outliers(d: pd.DataFrame) -> tuple:
+def mask_outliers(d: pd.DataFrame, schema: Schema = REGIONAL) -> tuple:
     """|z| > 5 imaging and out-of-range clinical cells -> NaN. Returns (df, n_img, n_clin)."""
     d = d.copy()
-    img = d[IMAGING].apply(pd.to_numeric, errors="coerce")
+    img = d[schema.imaging].apply(pd.to_numeric, errors="coerce")
     bad = img.abs() > Z_OUTLIER_SD
-    d[IMAGING] = img.mask(bad)
+    d[schema.imaging] = img.mask(bad)
     n_clin = 0
     for col, (lo, hi) in CLINICAL_RANGES.items():
         v = pd.to_numeric(d[col], errors="coerce")
@@ -154,7 +183,8 @@ def coalesce_same_time(df: pd.DataFrame) -> pd.DataFrame:
     return df.groupby(keys, as_index=False, sort=False).first()
 
 
-def emit_unpaired_clinical(df: pd.DataFrame, thresh_months: float = CLINICAL_TIMEDIF_MONTHS) -> tuple:
+def emit_unpaired_clinical(df: pd.DataFrame, thresh_months: float = CLINICAL_TIMEDIF_MONTHS,
+                           schema: Schema = REGIONAL) -> tuple:
     """Clinical farther than ``thresh_months`` from its MRI becomes a clinical-only visit."""
     df = df.copy()
     timedif = df["timedif_clinical"].to_numpy(dtype=float)
@@ -163,55 +193,79 @@ def emit_unpaired_clinical(df: pd.DataFrame, thresh_months: float = CLINICAL_TIM
     clin = df.loc[split].copy()
     clin[TIME_COL] = clin[TIME_COL].to_numpy(dtype=float) + clin["timedif_clinical"].to_numpy(dtype=float) / 12.0
     clin["timedif_clinical"] = 0.0
-    clin[IMAGING] = np.nan
+    clin[schema.imaging] = np.nan
     clin["session_id"] = clin["session_id"].astype(str) + "_clin"
     df.loc[far, CLINICAL_COLS] = np.nan
     out = coalesce_same_time(pd.concat([df, clin], ignore_index=True)) if len(clin) else df
     return out.reset_index(drop=True), int(far.sum()), int(len(clin))
 
 
-def _read_csv(path: str, site: str, state: str) -> tuple:
+def _merge_composites(d: pd.DataFrame, composite_dir: str, site: str, schema: Schema) -> pd.DataFrame:
+    """Add the composite columns from ``<composite_dir>/data_<site>_z.csv`` on (participant_id, session_id)."""
+    path = os.path.join(composite_dir, f"data_{site}_z.csv")
+    c = pd.read_csv(path, low_memory=False, usecols=["participant_id", "session_id", "time"] + schema.imaging)
+    c["participant_id"] = c["participant_id"].astype(str).str.strip()
+    c["session_id"] = c["session_id"].astype(str)
+    c = c.drop_duplicates(subset=["participant_id", "session_id"])
+    out = d.drop(columns=[x for x in schema.imaging if x in d.columns]).merge(
+        c.rename(columns={"time": "_time_comp"}), on=["participant_id", "session_id"], how="left",
+        validate="many_to_one")
+    t0, t1 = pd.to_numeric(out["time"], errors="coerce"), pd.to_numeric(out["_time_comp"], errors="coerce")
+    both = t0.notna() & t1.notna()
+    if not np.allclose(t0[both], t1[both]):
+        raise ValueError(f"{path}: visit times disagree with the site CSV; rebuild the composites")
+    return out.drop(columns="_time_comp")
+
+
+def _read_csv(path: str, site: str, state: str, schema: Schema = REGIONAL,
+              composite_dir: Optional[str] = None) -> tuple:
     """One DPMoSt site CSV: state columns, GENETIC, outlier masking. Returns (df, n_img, n_clin)."""
     d = select_state(pd.read_csv(path, low_memory=False), state).assign(SITE=site)
     if GENETIC_SRC in d.columns:
         d["GENETIC"] = d[GENETIC_SRC]
-    missing = [c for c in BASE_COLS + X_COLS if c not in d.columns and c not in OPTIONAL_COLS]
-    if missing:
-        raise ValueError(f"{path}: missing columns {missing[:10]}")
     d["participant_id"] = d["participant_id"].astype(str).str.strip()
     d["session_id"] = d["session_id"].astype(str)
-    d, n_img, n_clin = mask_outliers(d)
-    return d.reindex(columns=["SITE"] + BASE_COLS + X_COLS), n_img, n_clin
+    if composite_dir is not None:
+        d = _merge_composites(d, composite_dir, site, schema)
+    cols = BASE_COLS + schema.imaging + CLINICAL_COLS
+    missing = [c for c in cols if c not in d.columns and c not in OPTIONAL_COLS]
+    if missing:
+        raise ValueError(f"{path}: missing columns {missing[:10]}")
+    d, n_img, n_clin = mask_outliers(d, schema)
+    return d.reindex(columns=["SITE"] + cols), n_img, n_clin
 
 
-def _clean_visits(df: pd.DataFrame, meta: Dict[str, Any]) -> pd.DataFrame:
+def _clean_visits(df: pd.DataFrame, meta: Dict[str, Any], schema: Schema = REGIONAL) -> pd.DataFrame:
     """QC, years, dedup, clinical-only visits and sign flip (worse = positive)."""
     n0 = len(df)
     df = df[df["fail"] == False].copy()  # noqa: E712  (same test as prepare_data)
     df[TIME_COL] = pd.to_numeric(df[TIME_COL], errors="coerce").astype(float) / 12.0
     df["timedif_clinical"] = pd.to_numeric(df["timedif_clinical"], errors="coerce").astype(float)
     df = df.drop_duplicates(subset=[ID_COL, TIME_COL]).dropna(subset=[ID_COL, TIME_COL])
-    df = df.dropna(subset=X_COLS, how="all").reset_index(drop=True)
+    df = df.dropna(subset=schema.x_cols, how="all").reset_index(drop=True)
     meta["n_rows_dropped_qc_dup_empty"] = int(n0 - len(df))
 
-    df, n_far, n_clin_only = emit_unpaired_clinical(df)
-    df = df.dropna(subset=X_COLS, how="all").reset_index(drop=True)
+    df, n_far, n_clin_only = emit_unpaired_clinical(df, schema=schema)
+    df = df.dropna(subset=schema.x_cols, how="all").reset_index(drop=True)
     meta["n_mri_visits_unpaired_from_clinical"] = n_far
     meta["n_clinical_only_visits_added"] = n_clin_only
 
-    flip = [b for b in X_COLS if not any(x in b for x in ("Ventricle", "TD", "PIGD"))]
+    # MoCA is flipped even when it is not a biomarker: MoCA__raw is recovered as -MoCA.
+    flip = [b for b in schema.imaging + CLINICAL_COLS
+            if "ventricle" not in b.lower() and not any(x in b for x in ("TD", "PIGD"))]
     df[flip] = -df[flip].astype(float)
     return df
 
 
-def read_sites(data_dir: str, sites: Sequence[str], state: str) -> tuple:
+def read_sites(data_dir: str, sites: Sequence[str], state: str, schema: Schema = REGIONAL,
+               composite_dir: Optional[str] = None) -> tuple:
     """Concatenated, masked, paired, sign-flipped visits of all sites, plus aggregate meta."""
     meta: Dict[str, Any] = {"sites": list(sites), "state": state, "n_imaging_cells_masked": 0,
                             "n_clinical_cells_masked": 0, "raw_rows": {}}
     frames = []
     for site in sites:
         path = os.path.join(data_dir, SITE_FILES.get(site, os.path.join(f"analysis_{site}", f"data_{site}_pd.csv")))
-        d, n_img, n_clin = _read_csv(path, site, state)
+        d, n_img, n_clin = _read_csv(path, site, state, schema, composite_dir)
         meta["n_imaging_cells_masked"] += n_img
         meta["n_clinical_cells_masked"] += n_clin
         meta["raw_rows"][site] = int(len(d))
@@ -223,7 +277,7 @@ def read_sites(data_dir: str, sites: Sequence[str], state: str) -> tuple:
     meta["ids_site_prefixed"] = bool((owners > 1).any())
     if meta["ids_site_prefixed"]:
         df[ID_COL] = df["SITE"] + ":" + df[ID_COL]
-    return _clean_visits(df, meta), meta
+    return _clean_visits(df, meta, schema), meta
 
 
 def nsd_split(df: pd.DataFrame, seed: int) -> tuple:
@@ -319,21 +373,32 @@ def load(data_csv: str, connectome: str, *, t_max: float = 40.0, seed: int = 75,
          sites: Sequence[str] = SITES, state: str = "either", split_seed: int = 75,
          missing: str = "mask", split: str = "nsd", val_sites: Sequence[str] = (NSD_SITE,),
          train_subgroups: Sequence[str] = ("Hyposmia",),
-         exclude_subgroups: Sequence[str] = ()) -> Dataset:
+         exclude_subgroups: Sequence[str] = (), biomarkers: str = "regional",
+         include_clinical: bool = True, composite_dir: Optional[str] = None) -> Dataset:
     """``data_csv`` is the DPMoSt base directory holding the ``analysis_<site>/`` folders.
 
     ``exclude_subgroups``: subjects with any visit in one of these ``subgroup`` labels (e.g. Hyposmia) are
     dropped before anything else (split, clinical z reference, fit): they are in neither train nor val.
+
+    ``biomarkers="composite"``: the 14 bilateral composites (``COMPOSITE_*``) instead of the 84 regions,
+    read from ``composite_dir`` (default ``<parent of data_csv>/enigma_pd_composite``, built by
+    ``scripts/build_enigma_composites.py``). ``include_clinical=False`` leaves MoCA / TD / PIGD out of the
+    biomarkers (clinical-only visits are then dropped; the raw scores stay as metadata).
     """
     if missing != "mask":
         raise ValueError("enigma_pd supports missing='mask' only")
     if not os.path.isdir(data_csv):
         raise ValueError(f"enigma_pd: data_csv must be the DPMoSt base directory, got {data_csv!r}")
+    schema = schema_for(biomarkers, include_clinical)
+    if biomarkers == "composite" and composite_dir is None:
+        composite_dir = os.path.join(os.path.dirname(os.path.normpath(data_csv)), "enigma_pd_composite")
     k_labels = list(pd.read_csv(connectome, index_col=0).index)
-    if sorted(k_labels) != sorted(CONNECTED_IMAGING):
-        raise ValueError(f"connectome labels must be the {len(CONNECTED_IMAGING)} ENIGMA *{SUFFIX} regions")
+    if sorted(k_labels) != sorted(schema.connected):
+        raise ValueError(f"connectome labels must be the {len(schema.connected)} {biomarkers} imaging nodes")
 
-    df, meta = read_sites(data_csv, sites, state)
+    df, meta = read_sites(data_csv, sites, state, schema, composite_dir if biomarkers == "composite" else None)
+    meta["biomarkers"] = biomarkers
+    meta["include_clinical"] = bool(include_clinical)
     if exclude_subgroups:
         drop = set(map(str, exclude_subgroups))
         bad = set(df.loc[df["GENETIC"].astype(str).str.strip().isin(drop), ID_COL])
@@ -357,7 +422,7 @@ def load(data_csv: str, connectome: str, *, t_max: float = 40.0, seed: int = 75,
         raise ValueError(f"split must be 'nsd', 'site' or 'ppmi_strat', got {split!r}")
     df, z_info = clinical_to_z(df, ID_COL, TIME_COL, CLINICAL_Z, train_ids)
 
-    patients = parse_data(df, subj_id_col=ID_COL, time_col=TIME_COL, X_cols=X_COLS,
+    patients = parse_data(df, subj_id_col=ID_COL, time_col=TIME_COL, X_cols=schema.x_cols,
                           clinical_cols=[], metadata_cols=METADATA_COLS)
     by_id = {str(p["id"]): p for p in patients}
     x_train = [by_id[i] for i in train_ids]
@@ -368,15 +433,15 @@ def load(data_csv: str, connectome: str, *, t_max: float = 40.0, seed: int = 75,
     for p in x_train:
         p["initial_beta"] = float(rng.uniform(0.0, t_max / 2.0))
 
-    K, disconnected = build_connectome(connectome, X_COLS, pad_missing=True)
-    if sorted(disconnected) != sorted(VENTRICLES + CLINICAL_COLS):
+    K, disconnected = build_connectome(connectome, schema.x_cols, pad_missing=True)
+    if sorted(disconnected) != sorted(schema.ventricles + schema.clinical):
         raise ValueError(f"unexpected disconnected nodes: {disconnected}")
 
-    info = _summary(df, train_ids, val_ids)
+    info = _summary(df, train_ids, val_ids, schema)
     info.update(split_info, prepare=meta, clinical_z=z_info,
                 beta_init=f"random uniform(0, {t_max / 2:g}), seed {seed}")
-    return Dataset(x_train=x_train, x_val=[by_id[i] for i in val_ids], K=K, x_cols=list(X_COLS),
-                   groups=biomarker_groups(X_COLS, CLINICAL_COLS), info=info)
+    return Dataset(x_train=x_train, x_val=[by_id[i] for i in val_ids], K=K, x_cols=list(schema.x_cols),
+                   groups=biomarker_groups(schema.x_cols, schema.clinical), info=info)
 
 
 def load_extra(csv_path: str, label: str, clinical_z: Dict[str, Any], *, state: str = "either") -> tuple:
@@ -405,10 +470,10 @@ def load_extra(csv_path: str, label: str, clinical_z: Dict[str, Any], *, state: 
     return patients, meta
 
 
-def _summary(df: pd.DataFrame, train_ids: List[str], val_ids: List[str]) -> Dict[str, Any]:
+def _summary(df: pd.DataFrame, train_ids: List[str], val_ids: List[str], schema: Schema = REGIONAL) -> Dict[str, Any]:
     """Aggregate counts only (no subject IDs): safe for manifests."""
     split = np.where(df[ID_COL].isin(set(val_ids)), "val", "train")
-    has_img = df[IMAGING].notna().any(axis=1).to_numpy()
+    has_img = df[schema.imaging].notna().any(axis=1).to_numpy()
     has_clin = df[CLINICAL_COLS].notna().any(axis=1).to_numpy()
     kind = np.select([has_img & has_clin, has_img], ["paired", "imaging_only"], "clinical_only")
     subj = df.assign(_split=split).groupby(ID_COL).first()
@@ -417,13 +482,13 @@ def _summary(df: pd.DataFrame, train_ids: List[str], val_ids: List[str]) -> Dict
                                subj.groupby(["SITE", "_split"]).size().items()}
     out["visits"] = {f"{sp}/{k}": int(n) for (sp, k), n in
                      pd.Series(kind).groupby([split, kind]).size().items()}
-    out["frac_missing"] = {"imaging": float(df[IMAGING].isna().to_numpy().mean()),
+    out["frac_missing"] = {"imaging": float(df[schema.imaging].isna().to_numpy().mean()),
                            "clinical": float(df[CLINICAL_COLS].isna().to_numpy().mean())}
     nvis = df.groupby(ID_COL).size()
     out["visits_per_subject"] = {"train_mean": float(nvis[nvis.index.isin(set(train_ids))].mean()),
                                  "val_mean": float(nvis[nvis.index.isin(set(val_ids))].mean())}
     out["followup_years_max"] = float(df[TIME_COL].max())
-    out["input_range"] = {"imaging": [float(np.nanmin(df[IMAGING])), float(np.nanmax(df[IMAGING]))],
+    out["input_range"] = {"imaging": [float(np.nanmin(df[schema.imaging])), float(np.nanmax(df[schema.imaging]))],
                           **{c: [float(np.nanmin(df[c])), float(np.nanmax(df[c]))] for c in CLINICAL_COLS}}
     return out
 

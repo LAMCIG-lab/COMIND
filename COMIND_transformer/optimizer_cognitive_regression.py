@@ -24,7 +24,9 @@ def fit_linear_cog_regression_multi(cog: np.ndarray, dt: np.ndarray,
     index_array = np.array([id_to_index[i] for i in ids])  # shape: (n_obs,)
     t_pred = dt + beta[index_array]
     
-    if cog.shape[0] == 1:
+    # A (1, n_obs) row vector is transposed; a (n_obs, n_cog) matrix is not,
+    # including a single observation, e.g. (1, 0) when there are no clinical columns.
+    if np.ndim(cog) == 2 and np.shape(cog)[0] == 1 and np.shape(cog)[0] != np.shape(t_pred)[0]:
         cog = cog.T
 
     cog = np.asarray(cog, dtype=float)
