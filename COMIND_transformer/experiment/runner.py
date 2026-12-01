@@ -29,7 +29,7 @@ from sklearn.base import clone
 from sklearn.model_selection import cross_validate
 
 from ..subtyping_em_transformer import SubtypingEM
-from . import adni, ppmi, ppmi_pooled
+from . import adni, enigma_pd, ppmi, ppmi_pooled
 from .config import ExperimentConfig
 from .data import Dataset, biomarker_weights, cv_splits
 from .diagnostics import (
@@ -37,7 +37,7 @@ from .diagnostics import (
 )
 from .manifest import write_manifest
 
-LOADERS = {"adni": adni, "ppmi": ppmi, "ppmi_pooled": ppmi_pooled}
+LOADERS = {"adni": adni, "ppmi": ppmi, "ppmi_pooled": ppmi_pooled, "enigma_pd": enigma_pd}
 STALE_SECONDS = 26 * 3600
 JOURNAL_RETRIES = 30
 

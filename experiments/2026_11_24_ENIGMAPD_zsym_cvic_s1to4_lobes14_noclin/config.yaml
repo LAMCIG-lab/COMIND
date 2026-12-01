@@ -1,0 +1,55 @@
+# ENIGMA-PD, 14 bilateral composites (SuStaIn-style, Shawa et al. 2025), NO clinical biomarkers.
+# Composites: area-weighted lobe means of the regional normative z (as Emile's 3_merge_lobes), L / R averaged:
+# frontal, parietal, temporal, occipital, cingulate, insula, putamen, caudate, thalamus, pallidum, hippocampus,
+# amygdala, accumbens, lateral ventricles (disconnected). NOT re-standardised against controls (SD < 1).
+# Built by scripts/build_enigma_composites.py into $COMIND_DATA/enigma_pd_composite; 13-node K from the raw IIT
+# streamlines (scripts/build_composite_connectome.py: summed per group pair, log1p, row-normalised, no kNN).
+# Same cohort and split as 2026_11_19_ENIGMAPD_zsym_cvic_s1to4_ppmistrat_nohypo (Hyposmia excluded), W0, s [1, 4].
+# On LONI (SGE):
+#   export COMIND_DATA=/ifs/loni/faculty/thompson/four_d/dsemchin/data
+#   python scripts/run_experiment.py <this file> --arm W0 --dry-run
+#   python scripts/run_experiment.py <this file> --arm W0 --smoke
+#   python scripts/submit_arms.py <this file> --scheduler sge --n-subtypes 1 2 3 4 5 --workers 6 12 20 28 30
+#   python scripts/rescore_cvic.py <this folder> --scheduler sge --arm W0 --n-subtypes 1 2 3 4 5
+#   python scripts/select_z.py <this folder>
+dataset: enigma_pd
+data_csv: $COMIND_DATA/enigma_pd   # DPMoSt base directory with analysis_<site>/data_<site>_pd.csv
+connectome: $COMIND_DATA/connectomes/K_13_composite_log_row.csv
+n_subtypes: 3
+data:
+  sites: [ppmi_pd, ppmi_prodromal, singapore, stanford, oxford]
+  missing: mask
+  state: either      # TD / PIGD / UPDRS-III: OFF, else ON
+  split: ppmi_strat  # PPMI PD + prodromal 50 / 50 on NSD x subgroup; see enigma_pd.ppmi_strat_split
+  train_subgroups: []
+  exclude_subgroups: [Hyposmia]   # dropped entirely (not a genetic group)
+  biomarkers: composite   # 14 bilateral composites, see header
+  include_clinical: false
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0   # s bounds [1, 4]
+  s_upper: 4.0
+  init_scalar_k_cap: 0.02
+  lambda_jsd: 0.0
+  scalar_K_center: 0.25
+n_init: 2
+objective: cv_lse
+cv_folds: 3
+cvic: true
+polish_f: true
+search_space:
+  lambda_f: [1.0e-2, 1.0e6, true]
+  lambda_kappa: [1.0e-2, 1.0e4, true]
+  lambda_scalar: [1.0e-2, 1.0e3, true]
+n_trials: 200
+n_startup_trials: 15
+worker_hours: 23.5   # below h_rt=24:00:00 in scripts/submit.sge
+arms:
+  W0: {}

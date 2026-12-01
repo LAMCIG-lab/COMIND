@@ -1,0 +1,47 @@
+# ENIGMA-PD (PPMI, Singapore, Stanford, Oxford), zsym with s bounds [2, 4] (start s = 3), z-score inputs,
+# CVIC for choosing Z. Same model and search as experiments/2026_11_04_PPMI_zsym_cvic_s2to4.
+# On LONI (SGE):
+#   export COMIND_DATA=/ifs/loni/faculty/thompson/four_d/dsemchin/data
+#   python scripts/run_experiment.py <this file> --arm W0 --dry-run
+#   python scripts/run_experiment.py <this file> --arm W0 --smoke
+#   python scripts/submit_arms.py <this file> --scheduler sge --n-subtypes 1 2 3 4 5 --workers 6 12 20 28 30
+#   python scripts/rescore_cvic.py <this folder> --scheduler sge --arm W0 --n-subtypes 1 2 3 4 5
+#   python scripts/select_z.py <this folder>
+dataset: enigma_pd
+data_csv: $COMIND_DATA/enigma_pd   # DPMoSt base directory with analysis_<site>/data_<site>_pd.csv
+connectome: $COMIND_DATA/connectomes/K_82_log_knn8_row.csv
+n_subtypes: 3
+data:
+  sites: [ppmi, singapore, stanford, oxford]
+  missing: mask
+  state: either      # TD / PIGD / UPDRS-III: OFF, else ON
+  split_seed: 75     # val = stage-stratified half of the PPMI subjects with an NSD label (Not NSD included)
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 2.0   # s bounds [2, 4]
+  s_upper: 4.0
+  init_scalar_k_cap: 0.02
+  lambda_jsd: 0.0
+  scalar_K_center: 0.25
+n_init: 2
+objective: cv_lse
+cv_folds: 3
+cvic: true
+polish_f: true
+search_space:
+  lambda_f: [1.0e-2, 1.0e6, true]
+  lambda_kappa: [1.0e-2, 1.0e4, true]
+  lambda_scalar: [1.0e-2, 1.0e3, true]
+n_trials: 200
+n_startup_trials: 15
+worker_hours: 23.5   # below h_rt=24:00:00 in scripts/submit.sge
+arms:
+  W0: {}
+  W50: {clinical_weight_share: 0.5}   # 84 imaging + 3 clinical: each clinical score weighs 28x an imaging region

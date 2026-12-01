@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional
 
 import yaml
 
-DATASETS = ("adni", "ppmi", "ppmi_pooled")
+DATASETS = ("adni", "ppmi", "ppmi_pooled", "enigma_pd")
 OBJECTIVES = ("cv_lse", "cv_forecast", "cvic", "bic", "bic_gauss")
 
 # Passed to SubtypingEM unless the config's ``estimator`` overrides them.

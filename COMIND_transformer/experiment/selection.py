@@ -44,8 +44,8 @@ def best_trial(study_dir: str, by: Optional[str] = "cv_cvic") -> FrozenTrial:
 
 def select_z(exp_dir: str, arm: str, *, by: Optional[str] = "cv_cvic", rescored: bool = False,
              alpha: float = 0.05, bonferroni: bool = True, n_draw: int = 200_000,
-             seed: int = 0) -> Dict[str, Any]:
-    """Run the ordered Tukey test over every ``<exp_dir>/<arm>/k<Z>`` study.
+             seed: int = 0, min_z: int = 1) -> Dict[str, Any]:
+    """Run the ordered Tukey test over every ``<exp_dir>/<arm>/k<Z>`` study with Z >= ``min_z``.
 
     ``rescored=True`` tests the fresh-fold scores of ``rescore.py`` (see there) instead of
     the in-study CV scores the best trial was chosen on.
@@ -53,6 +53,7 @@ def select_z(exp_dir: str, arm: str, *, by: Optional[str] = "cv_cvic", rescored:
     from .rescore import collect
     dirs = glob.glob(os.path.join(exp_dir, arm, "k*", "journal.log"))
     zs = sorted(int(re.search(r"k(\d+)$", os.path.dirname(d)).group(1)) for d in dirs)
+    zs = [z for z in zs if z >= min_z]
     if len(zs) < 2:
         raise ValueError(f"{exp_dir}/{arm}: need studies for at least 2 values of Z, found {zs}")
 
@@ -90,7 +91,7 @@ def select_z(exp_dir: str, arm: str, *, by: Optional[str] = "cv_cvic", rescored:
     tests = [{"z": zs[i], "gap": float(info["gaps"][i]), "se": float(info["se"][i]),
               "p": float(info["pvalues"][i]), "rejected": bool(info["rejected"][i])}
              for i in range(len(zs) - 1) if np.isfinite(info["pvalues"][i])]
-    return {"arm": arm, "selected_n_subtypes": zs[idx - 1], "candidates": zs, "best_by": by or "objective", "rescored": rescored,
+    return {"arm": arm, "selected_n_subtypes": zs[idx - 1], "candidates": zs, "best_by": by or "objective", "rescored": rescored, "min_z": min_z,
             "cvic": dict(zip(zs, info["cvic"].tolist())), "tests": tests,
             "alpha_per_test": info["alpha"], "bonferroni": bonferroni,
             "n_subjects": len(ref[0]), "n_folds": n_folds, "best_trials": trials}
