@@ -1,12 +1,13 @@
 """Build analyze_results[_W50].ipynb for a zsym + CVIC experiment folder (+ an optional test script).
 
-    python scripts/build_analysis_notebook.py ADNI|PPMI|ENIGMAPD W0|W50 <experiment folder name> [--out nb.ipynb]
+    python scripts/build_analysis_notebook.py ADNI|PPMI|PPMI_POOLED|ENIGMAPD W0|W50 <experiment folder name> [--out nb.ipynb]
     python scripts/build_analysis_notebook.py PPMI W0 2026_11_04_PPMI_zsym_cvic --out /tmp/t.ipynb --test /tmp/t.py
 
 The notebook reads the experiment's z_selection.json (fresh-fold CVIC, from rescore_cvic.py +
 select_z.py) and loads the chosen trial through COMIND_transformer.experiment.results. ``--test``
 also writes the code cells as a plain script that saves every figure next to it (headless check).
-The dataset-specific validation sections exist for ADNI, PPMI and ENIGMAPD; add a branch for a new dataset.
+The dataset-specific validation sections exist for ADNI, PPMI (PD only), PPMI_POOLED (PD + prodromal,
+hyposmia held out) and ENIGMAPD; add a branch for a new dataset.
 """
 import argparse
 import json
@@ -17,7 +18,7 @@ import yaml
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 ap = argparse.ArgumentParser()
-ap.add_argument("ds")
+ap.add_argument("ds", choices=("ADNI", "PPMI", "PPMI_POOLED", "ENIGMAPD"))
 ap.add_argument("arm")
 ap.add_argument("exp_name")
 ap.add_argument("--out")
@@ -45,10 +46,19 @@ COMPOSITE = CFG.get("data", {}).get("biomarkers", "regional") == "composite"   #
 NO_CLIN = not CFG.get("data", {}).get("include_clinical", True)
 S_LO, S_HI = float(CFG["estimator"]["s_lower_value"]), float(CFG["estimator"]["s_upper"])
 S_MID = 0.5 * (S_LO + S_HI)
+OBS = CFG["estimator"].get("obs_model", "scale")
+if OBS == "zsym":
+    OBS_TEXT = (f"zsym. The ODE state x(t) is in [0, 1]; the prediction on the z scale is `s (2x - 1)`,\n"
+                f"  with `s` the clipping level in [{S_LO:g}, {S_HI:g}], starting at {S_MID:g} (the only scale parameter; `c = -s`).")
+    XOBS = "x_obs = (z + s) / (2 s)"
+else:
+    OBS_TEXT = (f"scale. The ODE state x(t) is in [0, 1]; the prediction on the z scale is `s x` (x = 0 is the\n"
+                f"  normative mean z = 0), with `s` in [{S_LO:g}, {S_HI:g}] and no intercept.")
+    XOBS = "x_obs = z / s"
 N_TRIALS_TEXT = ("80 trials per Z, extended overnight to 200" if "s2to4" in EXP_NAME and DS != "ENIGMAPD"
                  else f"{int(CFG['n_trials'])} trials per Z")
-N_CLIN = 0 if NO_CLIN else {"ADNI": 2, "PPMI": 3, "ENIGMAPD": 3}[DS]
-N_IMG = 14 if COMPOSITE else {"ADNI": 82, "PPMI": 82, "ENIGMAPD": 84}[DS]
+N_CLIN = 0 if NO_CLIN else {"ADNI": 2, "PPMI": 3, "PPMI_POOLED": 3, "ENIGMAPD": 3}[DS]
+N_IMG = 14 if COMPOSITE else {"ADNI": 82, "PPMI": 82, "PPMI_POOLED": 82, "ENIGMAPD": 84}[DS]
 WEIGHTS = {
     "W0": "**Weights (W0):** every biomarker counts equally in the loss.",
     "W50": f"**Weights (W50):** the {N_CLIN} clinical scores together carry half of the loss, so each one weighs "
@@ -71,6 +81,9 @@ COHORT = {
                    if CFG.get("data", {}).get("split") == "ppmi_strat" else
                    "Val = a half of the PPMI subjects with an NSD label (Not NSD included), stratified by NSD stage; "
                    "train = everyone else (other sites and PPMI without an NSD label)."),
+    "PPMI_POOLED": "PD + prodromal (hyposmia held out completely, never fitted or tuned on). The rest, single-visit "
+                   "subjects included, split 80/20 into train / test (\"val\" below) stratified on cohort x subgroup "
+                   "x baseline NSD; CV folds stratified the same way.",
 }[DS]
 INPUTS = {
     "ADNI": "imaging = flipped W-scores (|z| > 5 masked); MoCA / ADAS13 = placeholder z vs training first visits.",
@@ -83,10 +96,14 @@ INPUTS = {
                     "; MoCA / TD_mean / PIGD_mean = placeholder z vs training first visits.")) if COMPOSITE else
                 "imaging = flipped ENIGMA normative z (`*_Z_predict`, |z| > 5 masked; lateral ventricles kept "
                 "unflipped as disconnected nodes); MoCA / TD_mean / PIGD_mean = placeholder z vs training first visits.",
+    "PPMI_POOLED": "imaging = flipped normative z (`*_Z_predict`, |z| > 5 masked, no shift); MoCA / TD_mean / "
+                   "PIGD_mean centred on the healthy-control mean, scaled by the training first-visit SD.",
 }[DS]
 CLINICAL = {"ADNI": '["MOCA", "ADAS13"]', "PPMI": '["MCATOT", "TD_score", "PIGD_score"]',
-            "ENIGMAPD": '["MoCA", "TD_mean", "PIGD_mean"]'}[DS]
-RAW_LABEL = {"ADNI": "imaging W-scores", "PPMI": "imaging normative z", "ENIGMAPD": "imaging normative z"}[DS]
+            "PPMI_POOLED": '["MoCA", "TD_mean", "PIGD_mean"]', "ENIGMAPD": '["MoCA", "TD_mean", "PIGD_mean"]'}[DS]
+RAW_LABEL = {"ADNI": "imaging W-scores", "PPMI": "imaging normative z", "PPMI_POOLED": "imaging normative z",
+             "ENIGMAPD": "imaging normative z"}[DS]
+CLIN_LABEL = "HC-centred z" if DS == "PPMI_POOLED" else "placeholder z"
 
 cells = []
 
@@ -100,12 +117,11 @@ def code(s):
 
 
 md(f"""
-# {DS} zsym + CVIC: results ({ARM}, s in [{S_LO:g}, {S_HI:g}])
+# {DS} {OBS} + CVIC: results ({ARM}, s in [{S_LO:g}, {S_HI:g}])
 
 Experiment `{EXP_NAME}` (see `config.yaml` / `NOTES.md` in this folder).
 
-- **Model:** zsym. The ODE state x(t) is in [0, 1]; the prediction on the z scale is `s (2x - 1)`,
-  with `s` the clipping level in [{S_LO:g}, {S_HI:g}], starting at {S_MID:g} (the only scale parameter; `c = -s`).
+- **Model:** {OBS_TEXT}
 - **Inputs:** {INPUTS}
 - {WEIGHTS}
 - **Cohort:** {COHORT}
@@ -114,7 +130,7 @@ Experiment `{EXP_NAME}` (see `config.yaml` / `NOTES.md` in this folder).
   folds, and Z is chosen by the ordered Tukey test on the fresh-fold CVIC (`z_selection.json`).
 
 **Plots are in ODE space, x in [0, 1],** unless a section says "raw z scale". Model curves are x(t).
-Observations are mapped with the inverse of the observation model, `x_obs = (z + s) / (2 s)`, and clipped to
+Observations are mapped with the inverse of the observation model, `{XOBS}`, and clipped to
 [0, 1] (values beyond +-s sit on the plateaus). The fit itself uses the raw z; the clipping is only for display
 (`CLIP_OBS`). The raw-z-scale sections repeat the spaghetti plots without any clipping or mapping.
 """)
@@ -235,7 +251,8 @@ clin_idx = t.data.groups["clinical"]
 row = trials.loc[TRIAL]
 print(f"Z={Z} trial {TRIAL}: CVIC ({'search folds, live' if LIVE else 'fresh folds'})={cvic.get(Z, float('nan')):.1f}  cv_lse={row.cv_lse:.4f}  "
       f"val_lse={row.val_lse:.4f}")
-print("penalties:", {k: f"{row[k]:.3g}" for k in ("lambda_f", "lambda_kappa", "lambda_scalar")})
+print("penalties:", {k: f"{row[k]:.3g}" for k in ("lambda_f", "lambda_kappa", "lambda_scalar", "lambda_jsd")
+                     if k in row})
 print(f"train n={int((subjects.split == 'train').sum())}, val n={int((subjects.split == 'val').sum())}, "
       f"{len(names)} biomarkers")
 ''')
@@ -390,7 +407,7 @@ plt.show()
 
 md("## Observed data on disease time (spaghetti, ODE space)\n\n"
    "Each line is one patient (a dot when it has one visit), placed at its fitted / inferred beta and coloured by "
-   "subtype; observations are `x_obs = (z + s) / (2 s)`. Thick lines are the model x(t).")
+   f"subtype; observations are `{XOBS}`. Thick lines are the model x(t).")
 
 code('''
 V = R.visits(t, clip=CLIP_OBS)   # id, split, subtype, time = beta + dt, biomarker, value (z), x (ODE space)
@@ -433,11 +450,11 @@ spaghetti("val", top, "Holdout: top regions")
 spaghetti("train", top, "Train: top regions")
 ''')
 
-code('''
+code(f'''
 clin_cols = [names.index(c) for c in CLINICAL if c in names]   # empty when clinical scores are not biomarkers
 if clin_cols:
-    spaghetti("val", clin_cols, "Holdout: clinical (placeholder z, ODE space)")
-    spaghetti("train", clin_cols, "Train: clinical (placeholder z, ODE space)")
+    spaghetti("val", clin_cols, "Holdout: clinical ({CLIN_LABEL}, ODE space)")
+    spaghetti("train", clin_cols, "Train: clinical ({CLIN_LABEL}, ODE space)")
 ''')
 
 md("### Regions by fitted s (ODE space)")
@@ -475,7 +492,7 @@ for split in splits:
 ''')
 
 md("## Observed data on the raw z scale (no clipping)\n\n"
-   f"Observations are the z values the model is fitted on ({RAW_LABEL} and clinical placeholder z, sign-flipped "
+   f"Observations are the z values the model is fitted on ({RAW_LABEL} and clinical {CLIN_LABEL}, sign-flipped "
    "so worse is positive); curves are the model prediction `s (2 x(t) - 1)`; dotted lines are its plateaus at "
    "+-s; the grey line is 0. Each title gives the share of observations beyond +-s, which is the share clipped "
    "in the ODE-space plots.")
@@ -528,10 +545,10 @@ spaghetti_raw("val", top, "Holdout: top regions")
 spaghetti_raw("train", top, "Train: top regions")
 ''')
 
-code('''
+code(f'''
 if clin_cols:
-    spaghetti_raw("val", clin_cols, "Holdout: clinical (placeholder z)")
-    spaghetti_raw("train", clin_cols, "Train: clinical (placeholder z)")
+    spaghetti_raw("val", clin_cols, "Holdout: clinical ({CLIN_LABEL})")
+    spaghetti_raw("train", clin_cols, "Train: clinical ({CLIN_LABEL})")
 ''')
 
 code('''
@@ -843,6 +860,249 @@ for split in ("train", "val"):
     plt.tight_layout()
     plt.show()
 ''')
+elif DS == "PPMI_POOLED":
+    md("## NSD stage vs disease time (Kendall tau)\n\n"
+       "Disease time = beta + follow-up. **Train:** the final visit and the NSD stage there. **Test** (\"val\") and "
+       "**hyposmia** (held out, placed with the final model): the first visit. Stage coding: `Not NSD` = 0, "
+       "1a / 1b = 1, 2a / 2b = 2, 3, 4+ (4 and above); missing stage is dropped. Kendall tau-b on the ordinal stage.\n\n"
+       "Two versions: **all staged** (Not NSD counted as 0) and **NSD-positive only** (stage >= 1). `Not NSD` mixes "
+       "prodromal subjects without synuclein pathology and PD subjects who are SAA-negative, so the positive-only "
+       "tau is the cleaner test of ordering. Rows by cohort show whether the trend holds within PD and within "
+       "prodromal, not only between them.")
+    code('''
+from COMIND_transformer.experiment.diagnostics import held_out_scores
+from COMIND_transformer.experiment.ppmi_pooled import nsd_stage
+
+NSD_ORDER = ["Not NSD", "1", "2", "3", "4+"]
+
+
+def nsd_code(v):
+    n = nsd_stage(v)
+    return np.nan if n is None else float(min(n, 4))
+
+
+def nsd_label(n):
+    return "Not NSD" if n == 0 else ("4+" if n >= 4 else str(int(n)))
+
+
+def place_rows(patients, beta, subtype, split):
+    rows = []
+    for p, b, z in zip(patients, np.asarray(beta, float), np.asarray(subtype, int)):
+        dt = np.asarray(p["dt"], float)
+        for j in range(len(dt)):
+            rows.append({"id": str(p["id"]), "split": split, "subtype": int(z), "beta": float(b),
+                         "time": float(b) + dt[j], "dt": dt[j], "cohort": p["cohort"][j],
+                         "subgroup": p["subgroup"][j], "NSD_STAGE": p["NSD_STAGE"][j], "HY": p["HY"][j]})
+    return rows
+
+
+def staging_visits(trial):
+    """Visit rows for train, test and hyposmia; hyposmia placed with this trial's model."""
+    hy = trial.data.extra_val.get("hyposmia", [])
+    h = held_out_scores(trial.est, hy, trial.data.groups) if hy else {"beta": [], "subtype": []}
+    rows = (place_rows(trial.data.x_train, trial.est.final_beta_, trial.est.final_assignments, "train")
+            + place_rows(trial.data.x_val, trial.npz["val_beta"], trial.npz["val_subtype"], "val")
+            + place_rows(hy, h["beta"], h["subtype"], "hyposmia"))
+    v = pd.DataFrame(rows)
+    v["NSD"] = [nsd_code(x) for x in v["NSD_STAGE"]]
+    v["HY_ord"] = pd.to_numeric(v["HY"], errors="coerce").clip(upper=4)
+    return v.sort_values("time")
+
+
+def stage_rows(v):
+    """Train: final visit; test / hyposmia: first visit."""
+    return pd.concat([v[v.split == "train"].groupby("id").tail(1),
+                      v[v.split != "train"].groupby("id").head(1)])
+
+
+def tau(d, col="NSD"):
+    d = d.dropna(subset=[col])
+    if len(d) < 3 or d[col].nunique() < 2:
+        return np.nan, np.nan, len(d)
+    r = kendalltau(d[col], d["time"])
+    return r.correlation, r.pvalue, len(d)
+
+
+VS = staging_visits(t)
+SR = stage_rows(VS)
+rows = []
+for split in ("train", "val", "hyposmia"):
+    for version, keep in (("all staged", lambda d: d), ("NSD-positive", lambda d: d[d.NSD >= 1])):
+        for cohort in ("all", "PD", "Prodromal"):
+            for k in [None] + list(range(Z)):
+                d = SR[SR.split == split]
+                d = d if cohort == "all" else d[d.cohort == cohort]
+                d = d if k is None else d[d.subtype == k]
+                tk, pk, n = tau(keep(d))
+                if n:
+                    rows.append({"split": split, "version": version, "cohort": cohort,
+                                 "subtype": "all" if k is None else k + 1, "n": n, "kendall tau": tk, "p": pk})
+nsd_tau = pd.DataFrame(rows)
+display(nsd_tau[nsd_tau.subtype == "all"].drop(columns="subtype").round(4))
+''')
+    code('''
+fig, axes = plt.subplots(1, 3, figsize=(18, 4.6), sharey=True)
+cohort_color = {"PD": "#C44E52", "Prodromal": "#4C72B0"}
+for ax, split in zip(axes, ("train", "val", "hyposmia")):
+    d = SR[(SR.split == split)].dropna(subset=["NSD"]).copy()
+    d["cat"] = d.NSD.map(nsd_label)
+    order_ = [c for c in NSD_ORDER if c in set(d.cat)]
+    if len(d) > 1:
+        sns.violinplot(data=d, x="cat", y="time", order=order_, ax=ax, cut=0, inner="box", color="0.88")
+        for cohort, color in cohort_color.items():
+            dc = d[d.cohort == cohort]
+            xs = np.array([order_.index(c) for c in dc.cat]) + rng.uniform(-0.18, 0.18, len(dc))
+            ax.scatter(xs, dc.time, s=10, alpha=0.6, color=color, label=f"{cohort} (n={len(dc)})", zorder=3)
+    ta, pa, na = tau(d)
+    tp, pp_, np_ = tau(d[d.NSD >= 1])
+    ax.set(title=f"{split}: tau={ta:.3f} (p={pa:.2g}, n={na})\\nNSD-positive tau={tp:.3f} (p={pp_:.2g}, n={np_})",
+           xlabel=f"NSD stage ({'final' if split == 'train' else 'first'} visit)", ylabel="disease time (years)")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=7)
+plt.tight_layout()
+plt.show()
+
+display(nsd_tau[(nsd_tau.subtype != "all") & (nsd_tau.cohort == "all")].round(4))
+''')
+    md("### Every training visit\n\nAll train visits (not only the last), so each subject's later visits count too. "
+       "Visits of one subject are not independent; the p-value is optimistic, the tau is descriptive. Also shown: "
+       "within-subject agreement, the share of longitudinal subjects whose NSD stage rose between visits (disease "
+       "time always rises with follow-up, so this is the share where stage and disease time move together).")
+    code('''
+tv = VS[(VS.split == "train")].dropna(subset=["NSD"])
+for version, d in (("all staged", tv), ("NSD-positive", tv[tv.NSD >= 1])):
+    tk, pk, n = tau(d)
+    print(f"train, every visit, {version:12s}: tau={tk:.3f} (p={pk:.3g}, n visits={n}, "
+          f"n subjects={d.id.nunique()})")
+moves = []
+for pid, g in tv.groupby("id"):
+    if len(g) >= 2:
+        g = g.sort_values("dt")
+        moves.append(np.sign(g.NSD.iloc[-1] - g.NSD.iloc[0]))
+moves = np.asarray(moves)
+if len(moves):
+    print(f"longitudinal train subjects with staged first and last visits: {len(moves)}; NSD stage rose "
+          f"{np.mean(moves > 0):.1%}, same {np.mean(moves == 0):.1%}, fell {np.mean(moves < 0):.1%}")
+''')
+    md("### NSD tau across Z\n\nThe same Kendall tau for each Z's chosen trial (lowest search-fold CVIC), to see "
+       "whether more subtypes help or hurt staging. Loads one trial per Z (~20 s each).")
+    code('''
+across = []
+for z in zs:
+    tz = R.load_trial(os.path.join(EXP_DIR, ARM, f"k{z}"), int(best[z]["trial"]))
+    sz = stage_rows(staging_visits(tz))
+    for split in ("train", "val", "hyposmia"):
+        d = sz[sz.split == split]
+        ta, pa, na = tau(d)
+        tp, pp_, np_ = tau(d[d.NSD >= 1])
+        tpd, _, _ = tau(d[(d.NSD >= 1) & (d.cohort == "PD")])
+        across.append({"Z": z, "split": split, "tau all": ta, "p all": pa, "n all": na,
+                       "tau NSD+": tp, "p NSD+": pp_, "n NSD+": np_, "tau NSD+ PD only": tpd})
+across = pd.DataFrame(across)
+display(across.round(4))
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 3.8), sharey=True)
+for ax, col in zip(axes, ("tau all", "tau NSD+")):
+    for split, m in (("train", "o-"), ("val", "s-"), ("hyposmia", "^-")):
+        a = across[across.split == split]
+        ax.plot(a.Z, a[col], m, label=split)
+    ax.axhline(0, color="0.5", lw=0.8)
+    ax.axvline(selection["selected_n_subtypes"], color="C3", ls="--", alpha=0.6)
+    ax.set(xlabel="Z", ylabel="Kendall tau (NSD vs disease time)", title=col, xticks=zs)
+    ax.grid(True, alpha=0.3)
+axes[0].legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+''')
+    md("## Hoehn & Yahr and cohort vs disease time\n\nH&Y keeps 0 (no signs, most prodromal subjects); 4 and 5 are "
+       "merged into 4. Cohort: AUC = P(a PD subject's disease time > a prodromal subject's) at the same visits.")
+    code('''
+rows = []
+for split in ("train", "val"):
+    d = SR[SR.split == split]
+    tk, pk, n = tau(d, "HY_ord")
+    tpd, ppd, npd = tau(d[d.cohort == "PD"], "HY_ord")
+    a, b = d.time[d.cohort == "PD"].to_numpy(), d.time[d.cohort == "Prodromal"].to_numpy()
+    auc = (np.mean(a[:, None] > b[None, :]) + 0.5 * np.mean(a[:, None] == b[None, :])) if len(a) and len(b) else np.nan
+    rows.append({"split": split, "H&Y tau": tk, "H&Y p": pk, "n": n, "H&Y tau PD only": tpd, "n PD": npd,
+                 "PD vs prodromal AUC": auc})
+display(pd.DataFrame(rows).round(4))
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 3.6), sharey=True)
+for ax, split in zip(axes, ("train", "val")):
+    d = SR[SR.split == split]
+    for cohort, color in cohort_color.items():
+        ax.hist(d.time[d.cohort == cohort], bins=25, alpha=0.55, color=color, density=True,
+                label=f"{cohort} (n={int((d.cohort == cohort).sum())})")
+    ax.set(title=f"{split}: disease time by cohort", xlabel="disease time (years)")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=8)
+axes[0].set_ylabel("density")
+plt.tight_layout()
+plt.show()
+''')
+    md("## Subtype associations\n\nSubgroup (genetic / RBD / sporadic), cohort, baseline NSD and TD / PIGD class "
+       "(Stebbins ratio of TD_mean to PIGD_mean at the first visit) against subtype, for train and test. External "
+       "checks only: none of these were used to fit or select.")
+    code('''
+def td_pigd(td, pigd):
+    ratio = np.inf if pigd == 0 else td / pigd
+    if td == 0 and pigd == 0:
+        return "none"
+    if ratio >= 1.5 or (td > 0 and pigd == 0):
+        return "TD"
+    if ratio <= 1.0 or (td == 0 and pigd > 0):
+        return "PIGD"
+    return "Indeterminate"
+
+
+place = subjects.set_index(["split", "id"])
+rows = []
+for split, patients in (("train", t.data.x_train), ("val", t.data.x_val)):
+    for p in patients:
+        cog = np.asarray(p["cog"], float)          # raw MoCA, TD_mean, PIGD_mean per visit
+        first = int(np.argmin(np.asarray(p["dt"], float)))
+        n = nsd_code(p["NSD_STAGE"][first])
+        rows.append({"split": split, "subtype": int(place.loc[(split, str(p["id"])), "subtype"]),
+                     "subgroup": p["subgroup"][first], "cohort": p["cohort"][first],
+                     "baseline NSD": np.nan if np.isnan(n) else nsd_label(n),
+                     "TD/PIGD": td_pigd(cog[first, 1], cog[first, 2]) if np.isfinite(cog[first, 1:3]).all() else np.nan})
+per = pd.DataFrame(rows)
+sub_names = [f"subtype {k + 1}" for k in range(Z)]
+per["subtype_name"] = per.subtype.map(lambda k: f"subtype {k + 1}")
+
+
+def heat(ct, title, ax, pct=False):
+    sns.heatmap(ct, ax=ax, annot=True, fmt=".1f" if pct else "d", cmap="YlOrRd" if pct else "Blues",
+                vmin=0 if pct else None, vmax=100 if pct else None, linewidths=0.5, linecolor="white")
+    ax.set_title(title, fontsize=10)
+    ax.set_yticklabels(ax.get_yticklabels(), rotation=0)
+
+
+def chi2_text(ct):
+    ct = ct.loc[ct.sum(axis=1) > 0, ct.sum(axis=0) > 0]
+    if ct.shape[0] < 2 or ct.shape[1] < 2:
+        return "n/a"
+    chi2, pval, dof, _ = chi2_contingency(ct)
+    return f"chi2={chi2:.1f}, dof={dof}, p={pval:.3g}"
+
+
+for split in ("train", "val"):
+    p = per[per.split == split]
+    cols_ = ("subgroup", "cohort", "baseline NSD", "TD/PIGD")
+    fig, axes = plt.subplots(1, len(cols_), figsize=(5.5 * len(cols_), 4.2))
+    for ax, col in zip(axes, cols_):
+        d = p.dropna(subset=[col])
+        ct = pd.crosstab(d[col], d.subtype_name).reindex(columns=sub_names, fill_value=0)
+        if col == "baseline NSD":
+            ct = ct.reindex([c for c in NSD_ORDER if c in ct.index])
+        ami = adjusted_mutual_info_score(d[col], d.subtype) if Z > 1 and len(d) else np.nan
+        print(f"{split:5s} {col:13s} n={len(d):3d}  AMI={ami:.4f}  {chi2_text(ct)}")
+        heat(ct, f"{split}: {col} (counts)", ax)
+    plt.tight_layout()
+    plt.show()
+''')
+
 else:  # ENIGMAPD
     md("## Cohort: subjects by site and split\n\n" + COHORT)
     code('''
@@ -1444,6 +1704,7 @@ if COMPOSITE:   # brain maps need the 82 Desikan-Killiany regions
     cells = cells[:BRAIN0]
 
 
+
 def to_lines(s):
     lines = s.split("\n")
     return [l + "\n" for l in lines[:-1]] + [lines[-1]]
@@ -1462,7 +1723,7 @@ nb = {
         for kind, s in cells
     ],
     "metadata": {
-        "kernelspec": {"display_name": "comind", "language": "python", "name": "python3"},
+        "kernelspec": {"display_name": "Python (comind)", "language": "python", "name": "comind"},
         "language_info": {"name": "python"},
     },
     "nbformat": 4,

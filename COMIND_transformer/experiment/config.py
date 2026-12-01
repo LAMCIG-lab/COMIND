@@ -24,6 +24,10 @@ ESTIMATOR_DEFAULTS: Dict[str, Any] = {
     "step": 0.01,
     "epsilon": 1e-2,
     "backend": "jax",
+    # Score (transform / cv_lse / val_*) on the same JAX RK4 trajectories the fit uses.
+    # Studies before 2026_11_24 scored on NumPy/LSODA; rescoring their top trials on JAX
+    # moved val_lse by <= 2e-4 relative with the same best trial per Z.
+    "transform_backend": "jax",
     "lambda_cog": 0.0,
     "lambda_beta": 0.0,
 }

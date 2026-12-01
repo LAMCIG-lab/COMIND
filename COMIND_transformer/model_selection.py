@@ -111,12 +111,15 @@ def compute_sse_per_biomarker(
     t_span,
     ode_method="LSODA",
     obs_weight=None,
+    trajectories=None,
 ):
     """
     Sum of squared errors per biomarker on training data.
 
     ``obs_weight`` is an optional (n_rows, n_biomarkers) array (1.0 =
     observed, 0.0 = missing). ``None`` treats every entry as observed.
+    ``trajectories`` (per-subtype (B, T) on ``t_span``) replaces the solve
+    with ``ode_method``.
 
     Returns
     -------
@@ -126,7 +129,7 @@ def compute_sse_per_biomarker(
     n_subtypes = len(cluster_f)
     sse_per_b = np.zeros(n_biomarkers)
     x0 = np.zeros(n_biomarkers)
-    X_pred_by_cluster = [
+    X_pred_by_cluster = list(trajectories) if trajectories is not None else [
         solve_system(
             x0, np.ravel(cluster_f[subtype]), K, t_span, scalar_K, kappa,
             ode_method=ode_method,

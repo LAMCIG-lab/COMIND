@@ -99,17 +99,23 @@ def _dxdt_from_traj(x, f, K_eff):
     return (1.0 - x) * (K_eff @ x + f[:, None])
 
 
-def subtype_trajs_and_dxdt(cluster_f, K, t_span, scalar_K, kappa, ode_method="LSODA"):
-    """Per-subtype (trajectory, dx/dt) on ``t_span``, both (B, T)."""
+def subtype_trajs_and_dxdt(cluster_f, K, t_span, scalar_K, kappa, ode_method="LSODA", trajs=None):
+    """Per-subtype (trajectory, dx/dt) on ``t_span``, both (B, T).
+
+    ``trajs`` (per-subtype (B, T)) replaces the solve with ``ode_method``; dx/dt is
+    then taken from the ODE right-hand side on those trajectories.
+    """
     n_biomarkers = np.ravel(cluster_f[0]).shape[0]
     kappa_arr = np.zeros(n_biomarkers) if kappa is None else np.asarray(kappa, dtype=np.float64)
     K_eff = float(scalar_K) * np.asarray(K, dtype=np.float64) + np.diag(kappa_arr)
+    given = trajs
     trajs, dxdts = [], []
     x0 = np.zeros(n_biomarkers)
     for z in range(len(cluster_f)):
         f = np.ravel(cluster_f[z]).astype(np.float64)
         x = np.asarray(
-            solve_system(x0, f, K, t_span, scalar_K, kappa, ode_method=ode_method),
+            given[z] if given is not None
+            else solve_system(x0, f, K, t_span, scalar_K, kappa, ode_method=ode_method),
             dtype=np.float64,
         )
         trajs.append(x)

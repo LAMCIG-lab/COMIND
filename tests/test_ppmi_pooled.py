@@ -93,3 +93,15 @@ def test_cv_splits_stratified_and_default_unchanged():
     base.cv_strata = strata
     for _, test in cv_splits(base, 3, 75):
         assert (strata[test] == "b").sum() == 3
+
+
+def test_cog_regression_single_visit_subtype():
+    # A subtype holding one single-visit subject: cog is one (1, n_features) row.
+    from COMIND_transformer.optimizer_cognitive_regression import fit_linear_cog_regression_multi
+    a, b = fit_linear_cog_regression_multi(np.array([[0.5, 1.0, 2.0]]), np.array([0.0]),
+                                           np.array([3.0]), np.array(["s"]))
+    assert a.shape == (3,) and np.isfinite(b)
+    # A (1, n_obs) row of one score is still read as one column.
+    a, _ = fit_linear_cog_regression_multi(np.array([[1.0, 2.0, 3.0]]), np.array([0.0, 1.0, 2.0]),
+                                           np.array([0.0]), np.array(["s", "s", "s"]))
+    assert a.shape == (1,)

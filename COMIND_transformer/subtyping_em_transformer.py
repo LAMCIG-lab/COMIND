@@ -203,9 +203,10 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
     with JAX versions (RK4 forward solve on ``t_span``, exact reverse-mode
     gradients, scipy L-BFGS-B). ``theta_solver_stages`` is ignored: each
     outer iteration runs exactly one stage. Cognitive regression, BIC and
-    checkpointing stay NumPy/LSODA, so the final BIC is an LSODA consistency
-    check on the JAX-fitted parameters. ``transform`` and ``transform_soft``
-    also stay NumPy/LSODA unless ``transform_backend="jax"``.
+    checkpointing stay NumPy/LSODA. ``transform`` / ``transform_soft`` and the
+    scoring trajectories (training SSE / sigma, BIC, CVIC, ``score``,
+    ``sse_per_biomarker``, cv_lse / val_*) stay NumPy/LSODA unless
+    ``transform_backend="jax"``, which puts all of them on the fit's RK4.
     Pass the same ``jax_pad_rows`` / ``jax_pad_patients`` to every CV fold so
     all folds share one compiled function. Requires ``pip install "jax[cpu]"``.
 
@@ -805,6 +806,33 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 ode_method=self.ode_method,
             )
             for z in range(self.n_subtypes)
+        ]
+
+    def _score_trajectories(self, cluster_f=None, scalar_K=None, kappa=None) -> list:
+        """Per-subtype (B, T) trajectories for scoring (SSE, sigma, BIC, CVIC, cv_lse, val_*).
+
+        JAX RK4 on ``t_span`` (the solver the fit uses) when ``transform_backend="jax"``,
+        NumPy/LSODA otherwise, so fits without the option score exactly as before.
+        Defaults to the fitted ``cluster_f`` / ``final_scalar_K`` / ``final_kappa``.
+        """
+        cluster_f = self.cluster_f if cluster_f is None else cluster_f
+        scalar_K = self.final_scalar_K if scalar_K is None else scalar_K
+        kappa = self.final_kappa if kappa is None else kappa
+        n_biomarkers = np.ravel(cluster_f[0]).shape[0]
+        if self._transform_backend_resolved() == "jax":
+            from .optimizer_jax import solve_trajectories_jax
+
+            kappa_arr = np.zeros(n_biomarkers) if kappa is None else np.ravel(kappa)
+            traj = np.asarray(solve_trajectories_jax(
+                cluster_f, kappa_arr, float(scalar_K), self.K, self.t_span,
+            ), dtype=np.float64)  # (Z, T, B)
+            return [np.ascontiguousarray(traj[z].T) for z in range(traj.shape[0])]
+        return [
+            solve_system(
+                np.zeros(n_biomarkers), np.ravel(f), self.K, self.t_span, scalar_K, kappa,
+                ode_method=self.ode_method,
+            )
+            for f in cluster_f
         ]
 
     def transform(self, X: list, use_cognitive_prior: bool = True, _shifted: bool = False) -> np.ndarray:
@@ -1434,7 +1462,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             transformed = self.transform(X, _shifted=True)
         beta = np.asarray(transformed["beta"], dtype=float)
         assignments = np.asarray(transformed["subtype"], dtype=int)
-        X_preds = self._transform_trajectories_numpy()
+        X_preds = self._score_trajectories()
         s = np.asarray(self.final_s, dtype=float).ravel()
         B = s.size
         sse = np.zeros(B)
@@ -2523,6 +2551,9 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             self.t_span,
             ode_method=self.ode_method,
             obs_weight=flat["obs_mask"],
+            trajectories=self._score_trajectories(
+                state["cluster_f"], state["current_scalar_K"], state["current_kappa"]
+            ),
         )
         k = count_bic_params(
             self.final_s,
@@ -2566,6 +2597,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         self._cvic_trajs_, self._cvic_dxdts_ = subtype_trajs_and_dxdt(
             self.cluster_f, self.K, self.t_span, self.final_scalar_K,
             self.final_kappa, ode_method=self.ode_method,
+            trajs=self._score_trajectories(),
         )
 
     def subject_loglik_cvic(self, X: list, n_gh: int = 15) -> np.ndarray:
@@ -2680,6 +2712,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             self.t_span,
             ode_method=self.ode_method,
             obs_weight=flat["obs_mask"],
+            trajectories=self._score_trajectories(new_f),
         )
         k = count_bic_params(
             self.final_s,
@@ -2918,19 +2951,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 f"(len(X)={len(X)}, len(beta)={len(beta)}, len(assignments)={len(assignments)})"
             )
 
-        n_biomarkers = X[0]["X_obs"].shape[1]
-        X_preds = [
-            solve_system(
-                np.zeros(n_biomarkers),
-                np.ravel(self.cluster_f[z]),
-                self.K,
-                self.t_span,
-                self.final_scalar_K,
-                self.final_kappa,
-                ode_method=self.ode_method,
-            )
-            for z in range(self.n_subtypes)
-        ]
+        X_preds = self._score_trajectories()
         lse = 0.0
         for i, p in enumerate(X):
             z = int(assignments[i])

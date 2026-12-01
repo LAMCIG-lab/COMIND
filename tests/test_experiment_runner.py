@@ -54,6 +54,7 @@ def test_arms_merge_and_coerce(config_path, tmp_path):
     assert s2.estimator["stop_rel_tol"] == 1e-4  # "1e-4" is a string in YAML
     assert s2.data_csv == str(tmp_path / "fake.csv")
     assert s2.estimator["backend"] == "jax"  # ESTIMATOR_DEFAULTS
+    assert s2.estimator["transform_backend"] == "jax"
 
 
 def test_biomarker_weights_share():
