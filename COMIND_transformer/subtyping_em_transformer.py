@@ -55,6 +55,10 @@ from .utils import (
     make_beta_grid,
     solve_system,
     initialize_beta,
+    GATE_KINDS,
+    gate_integral,
+    make_gate_spec,
+    snap_gate_tau,
     ensure_2d_cog,
     match_labels_best_overlap,
     split_observed,
@@ -65,6 +69,7 @@ _BACKENDS = {"numpy", "jax"}
 _ESTEP_MODES = {"current", "joint_grid"}
 _OBS_MODELS = ("scale", "zsym")
 _INITS = ("given", "kmeans")
+_KAPPA_SCOPES = ("all", "connected")
 _ZSYM_S0 = 2.0  # zsym start when the s bounds are not both set (the middle of [1, 3])
 _AT_UPPER_TOL = 1e-3
 
@@ -277,6 +282,21 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
     ``subject_loglik_cvic`` / ``score_cvic`` score held-out subjects by
     Gauss–Hermite marginalization of β and a log-sum-exp over subtypes;
     they do not refit β or z on the test subject.
+
+    Gated forcing (JAX backend only; default ``gate_kind=None`` = constant f):
+    ``dx/dt = (1 - x)(K_eff x + f_z * g_b(t))`` with ``g_b(t) = g(t)`` on
+    connected nodes (nonzero row of ``K``) and ``g_b = 1`` on disconnected
+    ones (ventricles, clinical scores). ``gate_kind="exp"``: g = exp(-t / tau);
+    ``"step"``: g = 1 for t < T, else 0, with T snapped to the solver grid
+    (``gate_tau_effective_``). ``gate_tau`` holds tau or T in years. Every
+    solve (fit, transform, scoring, CVIC) uses the gate. With
+    ``init="kmeans"`` a gated fit starts from a sparse f: ``n_seeds`` connected
+    seed regions per subtype at ``seed_dose / int g dt``, other connected
+    nodes at 0 (``initialization.initial_values``).
+
+    ``kappa_scope="connected"`` limits ``kappa_mode`` "shared" / "off" to the
+    connected nodes; disconnected nodes keep their own free kappa_b. The
+    default ``"all"`` applies the mode to every node.
     """
 
     def __init__(
@@ -350,6 +370,11 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         kappa_mode: str = "per_region",
         scalar_K_fixed: float = None,
         f_mask: np.ndarray = None,
+        kappa_scope: str = "all",
+        gate_kind: str = None,
+        gate_tau: float = 5.0,
+        n_seeds: int = 3,
+        seed_dose: float = 0.05,
     ):
         self.max_iter = max_iter
         self.t_max = t_max
@@ -448,6 +473,14 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         self.kappa_mode = kappa_mode
         self.scalar_K_fixed = scalar_K_fixed
         self.f_mask = f_mask
+        # kappa_scope "all" | "connected": nodes kappa_mode shared / off act on.
+        self.kappa_scope = kappa_scope
+        # Gated forcing (class doc): gate_kind None | "exp" | "step", gate_tau in
+        # years; n_seeds / seed_dose shape the sparse init of gated kmeans fits.
+        self.gate_kind = gate_kind
+        self.gate_tau = gate_tau
+        self.n_seeds = n_seeds
+        self.seed_dose = seed_dose
         self._validate_backend()
 
     def _validate_backend(self):
@@ -481,6 +514,23 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         )
         if network_opts and self.backend != "jax":
             raise ValueError("kappa_mode / scalar_K_fixed / f_mask require backend='jax'")
+        if getattr(self, "kappa_scope", "all") not in _KAPPA_SCOPES:
+            raise ValueError(
+                f"kappa_scope must be one of {_KAPPA_SCOPES}, got {self.kappa_scope!r}"
+            )
+        gate_kind = getattr(self, "gate_kind", None)
+        if gate_kind not in GATE_KINDS:
+            raise ValueError(f"gate_kind must be one of {GATE_KINDS}, got {gate_kind!r}")
+        if gate_kind is not None:
+            if self.backend != "jax":
+                raise ValueError("gate_kind requires backend='jax'")
+            tau = getattr(self, "gate_tau", None)
+            if tau is None or not np.isfinite(float(tau)) or not float(tau) > 0:
+                raise ValueError(f"gate_tau must be a finite value > 0, got {tau!r}")
+        if int(getattr(self, "n_seeds", 3)) < 1:
+            raise ValueError(f"n_seeds must be >= 1, got {self.n_seeds!r}")
+        if not float(getattr(self, "seed_dose", 0.05)) > 0:
+            raise ValueError(f"seed_dose must be > 0, got {self.seed_dose!r}")
         if getattr(self, "init", "given") not in _INITS:
             raise ValueError(f"init must be one of {_INITS}, got {self.init!r}")
         if int(getattr(self, "n_init", 1)) < 1:
@@ -508,21 +558,54 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             b = np.tile(b.reshape(1, 2), (n_biomarkers, 1)) if b.size == 2 else b.reshape(n_biomarkers, 2).copy()
         return b
 
+    def _connected_mask(self) -> np.ndarray:
+        """(B,) bool: True where the row of ``K`` has a nonzero entry (gets network input)."""
+        return np.abs(np.asarray(self.K, dtype=float)).sum(axis=1) > 0
+
+    def _kappa_mask(self):
+        """Nodes ``kappa_mode`` shared / off act on: None = all, else the connected mask."""
+        if getattr(self, "kappa_scope", "all") == "connected":
+            return self._connected_mask()
+        return None
+
+    def _fit_t_span(self) -> np.ndarray:
+        """The solver grid ``fit`` uses (``t_span`` once fitted)."""
+        t_span = getattr(self, "t_span", None)
+        if t_span is not None:
+            return np.asarray(t_span, dtype=float)
+        return np.linspace(0.0, self.t_max, int(self.t_max / self.step))
+
+    def _gate_tau_eff(self) -> float:
+        """``gate_tau``, snapped to the solver grid for a step gate."""
+        return snap_gate_tau(getattr(self, "gate_kind", None), float(self.gate_tau),
+                             self._fit_t_span())
+
+    def _gate(self):
+        """Forcing gate (``utils.GateSpec``) for every solve; None = constant forcing."""
+        kind = getattr(self, "gate_kind", None)
+        if kind is None:
+            return None
+        return make_gate_spec(kind, self._gate_tau_eff(), self._connected_mask().astype(float))
+
     def _network_kwargs(self) -> dict:
-        """kappa_mode / scalar_K_fixed for the JAX globals fits."""
+        """kappa_mode / scalar_K_fixed / kappa_mask / gate for the JAX globals fits."""
         return dict(
             kappa_mode=getattr(self, "kappa_mode", "per_region"),
             scalar_K_fixed=getattr(self, "scalar_K_fixed", None),
+            kappa_mask=self._kappa_mask(),
+            gate=self._gate(),
         )
 
     def _conform_network(self, kappa, scalar_K, cluster_f):
         """Apply kappa_mode, scalar_K_fixed and f_mask to starting / jittered values."""
         kappa = np.asarray(kappa, dtype=float).copy()
         mode = getattr(self, "kappa_mode", "per_region")
-        if mode == "shared":
-            kappa[:] = float(np.mean(kappa))
+        km = self._kappa_mask()
+        km = np.ones(kappa.size, dtype=bool) if km is None else km
+        if mode == "shared" and km.any():
+            kappa[km] = float(np.mean(kappa[km]))
         elif mode == "off":
-            kappa[:] = 0.0
+            kappa[km] = 0.0
         if getattr(self, "scalar_K_fixed", None) is not None:
             scalar_K = float(self.scalar_K_fixed)
         f_mask = getattr(self, "f_mask", None)
@@ -534,7 +617,9 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
     def _network_param_adjust(self, final_kappa) -> int:
         """BIC count correction: shared kappa is 1 parameter, off is 0, fixed scalar_K is 0."""
         mode = getattr(self, "kappa_mode", "per_region")
-        k_active = int(np.sum(np.abs(np.ravel(final_kappa)) >= 0.01))
+        km = self._kappa_mask()
+        kap = np.abs(np.ravel(final_kappa))
+        k_active = int(np.sum((kap if km is None else kap[km]) >= 0.01))
         adj = 0
         if mode == "shared":
             adj += int(k_active > 0) - k_active
@@ -632,6 +717,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 r, X, self.n_subtypes, c0, cols, self.scalar_K_center, self.random_state,
                 init_scalar_k_cap=self.init_scalar_k_cap,
                 zsym_s0=self._zsym_s0() if self._is_zsym() else None,
+                sparse_seed=self._sparse_seed_spec(),
             )
             em = clone(self).set_params(
                 init="given",
@@ -672,6 +758,17 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         self.chosen_initial_f_ = np.asarray(best.initial_f, dtype=float)
         return self
 
+    def _sparse_seed_spec(self):
+        """Sparse-init settings for gated kmeans fits (None = the ungated init)."""
+        gate = self._gate()
+        if gate is None:
+            return None
+        return dict(
+            connected=self._connected_mask(),
+            n_seeds=int(self.n_seeds),
+            seed_value=float(self.seed_dose) / gate_integral(gate.kind, gate.tau),
+        )
+
     # Fitted state written by ``save``; enough for transform, score and CVIC.
     _SAVED_ATTRS = (
         "t_span", "cluster_f", "final_s", "final_c", "final_s_clip", "final_kappa",
@@ -681,7 +778,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         "_sse_per_biomarker", "_var_per_biomarker_null", "sigma_sq_", "sigma_",
         "subtype_prior_", "log_subtype_prior_", "beta_train_", "beta_var_",
         "beta_kde_bandwidth_", "chosen_restart_", "failed_all_restarts_",
-        "chosen_initial_f_",
+        "chosen_initial_f_", "gate_tau_effective_",
     )
     _HISTORY_ATTRS = (
         "theta_history", "beta_history", "kappa_history", "assignment_history",
@@ -751,6 +848,9 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         if self.init == "kmeans":
             return self._fit_restarts(X)
         self.t_span = np.linspace(0.0, self.t_max, int(self.t_max / self.step))
+        self.gate_tau_effective_ = (
+            None if getattr(self, "gate_kind", None) is None else self._gate_tau_eff()
+        )
         self.assignment_probabilities_ = None
         self._checkpoint_path = checkpoint_path
         self._checkpoint_X = X
@@ -804,6 +904,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 self.final_scalar_K,
                 self.final_kappa,
                 ode_method=self.ode_method,
+                gate=self._gate(),
             )
             for z in range(self.n_subtypes)
         ]
@@ -824,13 +925,13 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
 
             kappa_arr = np.zeros(n_biomarkers) if kappa is None else np.ravel(kappa)
             traj = np.asarray(solve_trajectories_jax(
-                cluster_f, kappa_arr, float(scalar_K), self.K, self.t_span,
+                cluster_f, kappa_arr, float(scalar_K), self.K, self.t_span, gate=self._gate(),
             ), dtype=np.float64)  # (Z, T, B)
             return [np.ascontiguousarray(traj[z].T) for z in range(traj.shape[0])]
         return [
             solve_system(
                 np.zeros(n_biomarkers), np.ravel(f), self.K, self.t_span, scalar_K, kappa,
-                ode_method=self.ode_method,
+                ode_method=self.ode_method, gate=self._gate(),
             )
             for f in cluster_f
         ]
@@ -914,6 +1015,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 obs_weight=obs_weight_i,
                 beta_upper=None if caps is None else caps[idx:idx + 1],
                 X_preds=None if _trajectories is None else X_preds,
+                gate=self._gate(),
             )
             results[idx]["beta"] = float(beta_vec[0])
             results[idx]["subtype"] = best_z
@@ -1119,6 +1221,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                     obs_weight=obs_weight_i,
                     beta_upper=upper_i,
                     X_preds=given_preds,
+                    gate=self._gate(),
                 )
                 beta_by_z[z] = float(beta_vec[0])
                 lse_by_z[z] = float(lse_z)
@@ -1150,6 +1253,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 obs_weight=obs_weight_i,
                 beta_upper=upper_i,
                 X_preds=given_preds,
+                gate=self._gate(),
             )
             beta_joint = float(beta_vec[0])
             best_z = int(best_z)
@@ -1229,7 +1333,8 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         )
         if _trajectories is None:
             traj = solve_trajectories_jax(
-                self.cluster_f, self.final_kappa, self.final_scalar_K, self.K, self.t_span
+                self.cluster_f, self.final_kappa, self.final_scalar_K, self.K, self.t_span,
+                gate=self._gate(),
             )
         else:
             traj = trajectories_to_jax(_trajectories)
@@ -1733,7 +1838,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             c = -s_clip.copy()
         X_preds = precompute_trajectories(
             cluster_f, self.K, self.t_span, scalar_K, kappa,
-            ode_method=self.ode_method,
+            ode_method=self.ode_method, gate=self._gate(),
         )
         sse_mat = sse_matrix(
             flat["X_obs"] - c[None, :],
@@ -2257,6 +2362,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 obs_weight=flat["obs_weight"],
                 X_preds=globals_trajectories,
                 packed=packed,
+                gate=self._gate(),
             )
             self.assignment_probabilities_ = probs
         elif self.estep_mode == "joint_grid":
@@ -2267,6 +2373,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 obs_weight=flat["obs_weight"],
                 X_preds=globals_trajectories,
                 packed=packed,
+                gate=self._gate(),
             )
             self._apply_beta_start(state, beta_start)
         else:
@@ -2275,6 +2382,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 obs_weight=flat["obs_weight"],
                 X_preds=globals_trajectories,
                 packed=packed,
+                gate=self._gate(),
             )
 
         self._update_cog_regression(state, flat)
@@ -2304,6 +2412,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             packed=packed,
             info=f_info,
             f_mask=getattr(self, "f_mask", None),
+            gate=self._gate(),
         )
         state["f_step_nit"] = int(f_info.get("nit", -1))
         state["f_step_message"] = str(f_info.get("message", ""))
@@ -2315,6 +2424,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             state["current_scalar_K"],
             self.K,
             self.t_span,
+            gate=self._gate(),
         )
 
         state["current_beta"], lse = estimate_beta_jax(
@@ -2532,6 +2642,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             state["current_scalar_K"],
             self.final_kappa,
             ode_method=self.ode_method,
+            gate=self._gate(),
         )
 
         self.n_obs_ = flat["n_obs"]
@@ -2597,7 +2708,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         self._cvic_trajs_, self._cvic_dxdts_ = subtype_trajs_and_dxdt(
             self.cluster_f, self.K, self.t_span, self.final_scalar_K,
             self.final_kappa, ode_method=self.ode_method,
-            trajs=self._score_trajectories(),
+            trajs=self._score_trajectories(), gate=self._gate(),
         )
 
     def subject_loglik_cvic(self, X: list, n_gh: int = 15) -> np.ndarray:
@@ -2614,6 +2725,13 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         """
         if not hasattr(self, "sigma_sq_") or not hasattr(self, "cluster_f"):
             raise RuntimeError("fit() must be called before subject_loglik_cvic()")
+        if getattr(self, "_cvic_trajs_", None) is None:
+            # Loaded models: rebuild from the scoring trajectories, as fit() does.
+            self._cvic_trajs_, self._cvic_dxdts_ = subtype_trajs_and_dxdt(
+                self.cluster_f, self.K, self.t_span, self.final_scalar_K,
+                self.final_kappa, ode_method=self.ode_method,
+                trajs=self._score_trajectories(), gate=self._gate(),
+            )
         return subject_logliks_cvic(
             X,
             cluster_f=self.cluster_f,
@@ -2636,6 +2754,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             verbose=self.verbose,
             trajs=getattr(self, "_cvic_trajs_", None),
             dxdts=getattr(self, "_cvic_dxdts_", None),
+            gate=self._gate(),
         )
 
     def score_cvic(self, X: list, n_gh: int = 15) -> float:
@@ -2694,6 +2813,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             packed=(packed, meta),
             info=info,
             f_mask=getattr(self, "f_mask", None),
+            gate=self._gate(),
         )
         F_post = np.stack([np.ravel(f) for f in new_f]).astype(float)
         self.cluster_f = new_f

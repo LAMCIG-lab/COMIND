@@ -3,9 +3,163 @@ import pandas as pd
 from scipy.integrate import solve_ivp
 from scipy.optimize import linear_sum_assignment
 import statsmodels.formula.api as smf
-from typing import Sequence
+from typing import NamedTuple, Optional, Sequence
 
 SOLVE_SYSTEM_CALLS = 0
+
+
+# ---------------------------------------------------------------------------
+# Forcing gate g(t): dx/dt = (1 - x) (K_eff x + f * g(t))
+# ---------------------------------------------------------------------------
+
+GATE_KINDS = (None, "exp", "step")
+
+
+class GateSpec(NamedTuple):
+    """Time gate on the forcing (NumPy side; ``jax_core.to_jax_gate`` converts it).
+
+    Attributes
+    ----------
+    kind : {"exp", "step"}
+        ``"exp"``: g(t) = exp(-t / tau). ``"step"``: g(t) = 1 for t < tau, else 0.
+    tau : float
+        tau (exp) or T (step), in years. A step T should sit on the solver grid
+        (``snap_gate_tau``) so no RK4 step straddles the switch.
+    mask : np.ndarray
+        (B,) float, 1 = gated node, 0 = always on. Per node:
+        ``g_b(t) = mask_b g(t) + (1 - mask_b)``.
+    """
+
+    kind: str
+    tau: float
+    mask: np.ndarray
+
+
+def make_gate_spec(kind, tau, mask) -> Optional[GateSpec]:
+    """``GateSpec`` for ``kind`` in ("exp", "step"); ``None`` for ``kind=None`` (no gate)."""
+    if kind not in GATE_KINDS:
+        raise ValueError(f"gate kind must be one of {GATE_KINDS}, got {kind!r}")
+    if kind is None:
+        return None
+    if not float(tau) > 0:
+        raise ValueError(f"gate tau must be > 0, got {tau!r}")
+    return GateSpec(kind, float(tau), np.asarray(mask, dtype=float).ravel().copy())
+
+
+def gate_active(gate) -> bool:
+    """True when ``gate`` actually gates something (not None, kind not None)."""
+    return gate is not None and getattr(gate, "kind", None) is not None
+
+
+def snap_gate_tau(kind, tau: float, t_span: np.ndarray) -> float:
+    """Step T snapped to the grid of ``t_span`` (``h * round(T / h)``, at least h); exp tau unchanged."""
+    if kind != "step":
+        return float(tau)
+    t_span = np.asarray(t_span, dtype=float)
+    h = float(t_span[1] - t_span[0])
+    return float(h * max(1, int(round(float(tau) / h))))
+
+
+def gate_integral(kind, tau: float) -> float:
+    """``int_0^inf g(t) dt``: tau for "exp", T for "step", inf for no gate."""
+    if kind is None:
+        return float("inf")
+    return float(tau)
+
+
+def gate_values(t, gate) -> np.ndarray:
+    """
+    Per-node gate ``g_b(t)``.
+
+    Returns (B,) for a scalar ``t`` and (B, T) for a 1-D ``t``. The step gate is
+    ``1`` for ``t < tau`` (0 at ``t = tau``). ``gate=None`` raises; callers
+    check ``gate_active`` first.
+    """
+    t = np.asarray(t, dtype=float)
+    if gate.kind == "exp":
+        g = np.exp(-t / gate.tau)
+    elif gate.kind == "step":
+        g = (t < gate.tau).astype(float)
+    else:
+        raise ValueError(f"unknown gate kind {gate.kind!r}")
+    m = np.asarray(gate.mask, dtype=float)
+    if t.ndim == 0:
+        return m * g + (1.0 - m)
+    return m[:, None] * g[None, :] + (1.0 - m)[:, None]
+
+
+def ode_rhs_on_grid(x: np.ndarray, f: np.ndarray, K_eff: np.ndarray, t_span, gate=None) -> np.ndarray:
+    """ODE right-hand side on a (B, T) trajectory: ``(1 - x)(K_eff x + f g(t))``."""
+    f = np.asarray(f, dtype=np.float64).ravel()
+    forcing = f[:, None] if not gate_active(gate) else f[:, None] * gate_values(t_span, gate)
+    return (1.0 - x) * (K_eff @ x + forcing)
+
+
+def _ivp_on_grid(ode_system, jacobian_ode, x0, t0, t1, t_eval, ode_method, jac_sparsity_arg):
+    """``solve_ivp`` on ``[t0, t1]`` returning (B, len(t_eval)), interpolating if it stops early."""
+    ivp_kwargs = dict(t_eval=t_eval, method=ode_method, jac=jacobian_ode)
+    if jac_sparsity_arg is not None:
+        ivp_kwargs["jac_sparsity"] = jac_sparsity_arg
+    sol = solve_ivp(ode_system, [t0, t1], x0, **ivp_kwargs)
+    y = sol.y
+    if y.shape[1] == len(t_eval):
+        return y
+    if not sol.success:
+        import warnings
+        warnings.warn(
+            f"solve_ivp ({ode_method}) did not reach all t_eval points "
+            f"({y.shape[1]}/{len(t_eval)}); interpolating onto t_span.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    y_out = np.empty((y.shape[0], len(t_eval)), dtype=float)
+    for b in range(y.shape[0]):
+        y_out[b] = np.interp(t_eval, sol.t, y[b], left=y[b, 0], right=y[b, -1])
+    return y_out
+
+
+def _solve_system_gated(x0, f, K_eff, t_span, ode_method, jac_sparsity_arg, gate):
+    """Gated LSODA solve. A step gate is integrated in two pieces, split at T."""
+    diag_K_eff = np.diag(K_eff)
+    eps = 1e-9
+    t_span = np.asarray(t_span, dtype=float)
+    t0, t_end = float(t_span[0]), float(t_span[-1])
+
+    def make(gfun):
+        def ode_system(t, x):
+            x = np.clip(x, 0.0, 1.0 - eps)
+            return (1.0 - x) * (K_eff @ x + f * gfun(t))
+
+        def jacobian_ode(t, x):
+            x = np.clip(x, 0.0, 1.0 - eps)
+            g = (K_eff @ x) + f * gfun(t)
+            J = (1 - x)[:, None] * K_eff
+            J[np.diag_indices_from(J)] = (1.0 - x) * diag_K_eff - g
+            return J
+
+        return ode_system, jacobian_ode
+
+    if gate.kind != "step":
+        ode_system, jacobian_ode = make(lambda t: gate_values(t, gate))
+        return _ivp_on_grid(ode_system, jacobian_ode, x0, t0, t_end, t_span,
+                            ode_method, jac_sparsity_arg)
+
+    T = float(gate.tau)
+    breaks = [t0, T, t_end] if t0 < T < t_end else [t0, t_end]
+    out = np.empty((len(x0), len(t_span)), dtype=float)
+    x_start = np.asarray(x0, dtype=float)
+    for k, (a, b) in enumerate(zip(breaks[:-1], breaks[1:])):
+        last = k == len(breaks) - 2
+        # Grid points of this piece: [a, b) (or [a, b] for the last piece).
+        sel = (t_span >= a) & ((t_span <= b) if last else (t_span < b))
+        g_piece = gate_values(0.5 * (a + b), gate)  # constant inside the piece
+        ode_system, jacobian_ode = make(lambda t, g=g_piece: g)
+        t_eval = np.unique(np.concatenate([t_span[sel], [a, b]]))
+        y = _ivp_on_grid(ode_system, jacobian_ode, x_start, a, b, t_eval,
+                         ode_method, jac_sparsity_arg)
+        out[:, sel] = y[:, np.searchsorted(t_eval, t_span[sel])]
+        x_start = y[:, -1]
+    return out
 
 
 def solve_system(
@@ -16,6 +170,7 @@ def solve_system(
     scalar_K: float = 1.0,
     kappa: np.ndarray = None,
     ode_method: str = "LSODA",
+    gate: Optional[GateSpec] = None,
 ) -> np.ndarray:
     """
     Solves the multivariate logistic ODE system given initial conditions and parameters.
@@ -34,6 +189,8 @@ def solve_system(
         Scalar for the connectivity matrix.
     kappa : np.ndarray
         Diag of K, representing self-propagation
+    gate : GateSpec, optional
+        Forcing gate: ``f`` becomes ``f * g_b(t)``. ``None`` = constant forcing.
     Returns
     -------
     np.ndarray
@@ -53,6 +210,12 @@ def solve_system(
         jac_sparsity_arg = K_sparsity
     else:
         jac_sparsity_arg = None
+
+    if gate_active(gate):
+        return _solve_system_gated(
+            np.asarray(x0, dtype=float), np.asarray(f, dtype=float), K_eff, t_span,
+            ode_method, jac_sparsity_arg, gate,
+        )
 
     def ode_system(t, x):
         # Logistic state must stay in [0, 1); clip to avoid blow-up in K_eff @ x.

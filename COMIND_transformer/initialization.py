@@ -5,6 +5,10 @@ Restart 0 is data-driven (k-means on each subject's imaging atrophy pattern).
 Other restarts draw a small random f, different per subtype, so the hard E-step
 does not send every patient to subtype 0. Network terms start off (kappa = 0)
 except an optional fourth restart with kappa = 0.1.
+
+Gated-forcing fits (``sparse_seed`` given) start from a sparse f instead: each
+subtype gets ``n_seeds`` connected seed regions at one value, every other
+connected region starts at 0, and disconnected nodes keep the schemes above.
 """
 from __future__ import annotations
 
@@ -131,6 +135,97 @@ def random_f_and_assignments(
     return f0, z0
 
 
+def _distinct_seed_sets(ranked: Sequence[np.ndarray], n_seeds: int) -> list:
+    """Top-``n_seeds`` of each ranking; a set equal to an earlier subtype's swaps its
+    lowest-ranked seed for the next-ranked node until it differs (when possible)."""
+    sets = []
+    for order in ranked:
+        order = np.asarray(order, dtype=int)
+        k = min(int(n_seeds), order.size)
+        chosen = list(order[:k])
+        nxt = k
+        while any(set(chosen) == set(prev) for prev in sets) and nxt < order.size:
+            chosen[-1] = int(order[nxt])
+            nxt += 1
+        sets.append(np.array(chosen, dtype=int))
+    return sets
+
+
+def sparse_data_driven_f(
+    patients: Sequence[dict],
+    z0: np.ndarray,
+    f0: np.ndarray,
+    c0: np.ndarray,
+    connected: np.ndarray,
+    n_seeds: int,
+    seed_value: float,
+    pattern_cols: Optional[Sequence[int]] = None,
+    zsym_s0: Optional[float] = None,
+) -> np.ndarray:
+    """
+    Sparse restart-0 forcing for gated fits.
+
+    For each k-means cluster, keep its mildest half (smallest mean atrophy over
+    ``pattern_cols``), average their profiles, and seed the top ``n_seeds``
+    connected nodes at ``seed_value``. Other connected nodes start at 0;
+    disconnected nodes keep their ``f0`` values. Seed sets differ between
+    subtypes where possible.
+    """
+    connected = np.asarray(connected, dtype=bool).ravel()
+    f0 = np.asarray(f0, dtype=float).copy()
+    Z, B = f0.shape
+    conn_idx = np.flatnonzero(connected)
+    if conn_idx.size == 0:
+        return f0
+    profiles = np.vstack([_patient_mean_profile(p, c0, zsym_s0) for p in patients])
+    cols = np.arange(B) if pattern_cols is None else np.asarray(pattern_cols, dtype=int).ravel()
+    severity = profiles[:, cols].mean(axis=1)
+    ranked = []
+    for z in range(Z):
+        members = np.flatnonzero(np.asarray(z0) == z)
+        if members.size == 0:
+            mean_profile = profiles.mean(axis=0)
+        else:
+            mild = members[np.argsort(severity[members], kind="stable")[: max(1, members.size // 2)]]
+            mean_profile = profiles[mild].mean(axis=0)
+        # Highest mean atrophy first; ties broken by node index.
+        ranked.append(conn_idx[np.argsort(-mean_profile[conn_idx], kind="stable")])
+    for z, seeds in enumerate(_distinct_seed_sets(ranked, n_seeds)):
+        f0[z, conn_idx] = 0.0
+        f0[z, seeds] = float(seed_value)
+    return f0
+
+
+def sparse_random_f(
+    f0: np.ndarray,
+    connected: np.ndarray,
+    n_seeds: int,
+    seed_value: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Random sparse forcing: ``n_seeds`` random connected seeds per subtype at
+    ``seed_value`` (all different between subtypes when there are enough
+    connected nodes), other connected nodes 0, disconnected nodes keep ``f0``."""
+    connected = np.asarray(connected, dtype=bool).ravel()
+    f0 = np.asarray(f0, dtype=float).copy()
+    Z = f0.shape[0]
+    conn_idx = np.flatnonzero(connected)
+    if conn_idx.size == 0:
+        return f0
+    k = min(int(n_seeds), conn_idx.size)
+    if Z * k <= conn_idx.size:
+        picks = rng.choice(conn_idx, size=Z * k, replace=False).reshape(Z, k)
+        sets = list(picks)
+    else:
+        sets = _distinct_seed_sets(
+            [rng.permutation(conn_idx) for _ in range(Z)], k
+        )
+    for z in range(Z):
+        f0[z, conn_idx] = 0.0
+        f0[z, np.asarray(sets[z], dtype=int)] = float(seed_value)
+    return f0
+
+
 def null_sse(
     patients: Sequence[dict], c0: np.ndarray, weights: Optional[np.ndarray] = None
 ) -> float:
@@ -170,11 +265,17 @@ def initial_values(
     seed: int,
     init_scalar_k_cap: Optional[float] = None,
     zsym_s0: Optional[float] = None,
+    sparse_seed: Optional[dict] = None,
 ) -> Dict:
     """Per-restart starting f, assignments, kappa, scalar_K, s and c.
 
     ``zsym_s0``: obs_model="zsym". Restart 0 builds its patterns from
     ``clip((z + s0) / (2 s0), 0, 1)`` and every restart starts s at ``s0``.
+
+    ``sparse_seed``: gated fits. A dict with ``connected`` (B,) bool,
+    ``n_seeds`` and ``seed_value``; f on connected nodes then starts sparse
+    (``sparse_data_driven_f`` for restart 0, ``sparse_random_f`` otherwise).
+    ``None`` keeps the ungated starts exactly (same random draws).
     """
     rng_r = np.random.default_rng(int(seed) + 1000 * int(restart))
     c0 = np.asarray(c0, dtype=float).ravel()
@@ -184,12 +285,19 @@ def initial_values(
             x_train, Z, c0, rng_r, pattern_cols=imaging_idx, zsym_s0=zsym_s0
         )
         kappa0 = np.zeros(B)
-    elif restart == 3:
-        f0, z0 = random_f_and_assignments(len(x_train), B, Z, rng_r)
-        kappa0 = np.full(B, 0.1)
+        if sparse_seed is not None:
+            f0 = sparse_data_driven_f(
+                x_train, z0, f0, c0, sparse_seed["connected"], sparse_seed["n_seeds"],
+                sparse_seed["seed_value"], pattern_cols=imaging_idx, zsym_s0=zsym_s0,
+            )
     else:
         f0, z0 = random_f_and_assignments(len(x_train), B, Z, rng_r)
-        kappa0 = np.zeros(B)
+        kappa0 = np.full(B, 0.1) if restart == 3 else np.zeros(B)
+        if sparse_seed is not None:
+            f0 = sparse_random_f(
+                f0, sparse_seed["connected"], sparse_seed["n_seeds"],
+                sparse_seed["seed_value"], rng_r,
+            )
     initial_scalar_K = float(scalar_K_center)
     if init_scalar_k_cap is not None:
         initial_scalar_K = min(initial_scalar_K, float(init_scalar_k_cap))

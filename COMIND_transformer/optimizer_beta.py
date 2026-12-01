@@ -2,7 +2,7 @@ import numpy as np
 from scipy.optimize import minimize
 
 from .kernel_jsd_multi import KernelJSDMulti
-from .utils import interp_uniform, solve_system
+from .utils import gate_active, interp_uniform, ode_rhs_on_grid, solve_system
 
 
 def reconstruction_sse(
@@ -256,8 +256,12 @@ def estimate_beta(
     obs_weight: np.ndarray = None,
     beta_upper: np.ndarray = None,
     X_preds: list = None,
+    gate=None,
 ) -> tuple:
     """Optimize all patient betas jointly with precomputed subtype trajectories.
+
+    ``gate`` (``utils.GateSpec``, optional): forcing gate for the trajectory
+    solve and the dx/dt used by the beta gradient (None = constant forcing).
 
     ``obs_weight`` is an optional (n_rows, n_biomarkers) array matching
     stacked ``X_obs`` (1.0 = observed, 0.0 = missing). ``None`` treats
@@ -297,11 +301,14 @@ def estimate_beta(
         else:
             x_k = solve_system(
                 np.zeros(n_biomarkers), f_cluster, K, t_span, scalar_K, kappa,
-                ode_method=ode_method,
+                ode_method=ode_method, gate=gate,
             )
         X_pred_by_cluster[subtype] = x_k
-        Kx_plus_f = K_eff @ x_k + f_cluster[:, None]
-        dxdt_by_cluster[subtype] = (1.0 - x_k) * Kx_plus_f
+        if gate_active(gate):
+            dxdt_by_cluster[subtype] = ode_rhs_on_grid(x_k, f_cluster, K_eff, t_span, gate)
+        else:
+            Kx_plus_f = K_eff @ x_k + f_cluster[:, None]
+            dxdt_by_cluster[subtype] = (1.0 - x_k) * Kx_plus_f
 
     def loss_and_grad(beta_vec):
         return _vectorized_beta_loss_and_grad(

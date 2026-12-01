@@ -3,8 +3,9 @@ JAX core for the SubtypingEM ``backend="jax"`` path.
 
 Forward model (identical to the NumPy path)::
 
-    dx/dt = (1 - x) * (K_eff @ x + f_z),   x(0) = 0,
+    dx/dt = (1 - x) * (K_eff @ x + f_z * g(t)),   x(0) = 0,
     K_eff = scalar_K * K + diag(kappa),
+    g(t) = 1 without a gate (see ``Gate``; ``gate=None`` keeps the ungated code path),
     prediction for row r (patient i, visit j) = s * x_{z_i}(dt_ij + beta_i)
 
 The ODE is integrated with fixed-step classical RK4 on the same ``t_span``
@@ -29,7 +30,9 @@ Every edit to this module (and to ``optimizer_jax.py``) must keep these:
   changes the trace.
 - Static arguments are only ``n_steps`` (int), ``n_bins`` (int), ``use_jsd``
   (bool) and ``auto_bandwidth`` (bool). Always pass them by keyword.
-  ``n_subtypes`` enters through array shapes.
+  ``n_subtypes`` enters through array shapes. The forcing gate is a ``Gate``
+  pytree of arrays (kind code, tau, mask), so changing the gate kind or tau
+  never recompiles; ``gate=None`` vs a ``Gate`` gives two traces.
 - No Python ``if`` on traced values inside jitted code. Use multiplication by
   the lambda, ``jnp.where``, or a static flag.
 - Integer arrays are int32, float arrays are float64, always.
@@ -148,8 +151,67 @@ def rhs(x: jnp.ndarray, K_eff: jnp.ndarray, f: jnp.ndarray) -> jnp.ndarray:
     return (1.0 - xc) * (K_eff @ xc + f)
 
 
+class Gate(NamedTuple):
+    """Forcing gate as a pytree of arrays, so kind and tau are traced (no recompile).
+
+    Attributes
+    ----------
+    code : int32 scalar
+        0 none, 1 exp, 2 step.
+    tau : float64 scalar
+        tau (exp) or T (step), years.
+    mask : float64 (B,)
+        1 = gated node, 0 = always on.
+    """
+
+    code: jnp.ndarray
+    tau: jnp.ndarray
+    mask: jnp.ndarray
+
+
+GATE_CODES = {None: 0, "exp": 1, "step": 2}
+
+
+def make_gate(kind, tau, mask) -> Gate:
+    """JAX ``Gate`` from a kind in ``GATE_CODES``, tau and a (B,) mask."""
+    return Gate(i32(GATE_CODES[kind]), f64(tau), f64(np.asarray(mask, dtype=float)))
+
+
+def to_jax_gate(gate) -> Optional[Gate]:
+    """``None`` for no gate; a ``Gate`` passes through; a ``utils.GateSpec`` is converted."""
+    if gate is None or isinstance(gate, Gate):
+        return gate
+    if getattr(gate, "kind", None) is None:
+        return None
+    return make_gate(gate.kind, gate.tau, gate.mask)
+
+
+def gate_value(t: jnp.ndarray, t_mid: jnp.ndarray, gate: Gate) -> jnp.ndarray:
+    """
+    Per-node gate ``g_b(t) = mask_b g(t) + (1 - mask_b)``, shape (B,).
+
+    The step gate is read at the RK4 step midpoint ``t_mid`` so it is constant
+    inside each step (with T on the grid it switches exactly between steps).
+    The exp gate is smooth and uses the stage time ``t``.
+    """
+    tau = jnp.where(gate.tau > 0.0, gate.tau, 1.0)  # keeps the unused branches finite
+    g = jnp.where(
+        gate.code == 1,
+        jnp.exp(-t / tau),
+        jnp.where(gate.code == 2, (t_mid < gate.tau).astype(jnp.float64), 1.0),
+    )
+    return gate.mask * g + (1.0 - gate.mask)
+
+
+def rhs_gated(t, t_mid, x, K_eff, f, gate) -> jnp.ndarray:
+    """``rhs`` with forcing ``f * gate_value(t, t_mid, gate)``."""
+    hi = 1.0 - CLIP_EPS
+    xc = jnp.where(x < 0.0, 0.0, jnp.where(x > hi, hi, x))
+    return (1.0 - xc) * (K_eff @ xc + f * gate_value(t, t_mid, gate))
+
+
 def solve_rk4(
-    f: jnp.ndarray, K_eff: jnp.ndarray, h: jnp.ndarray, n_steps: int
+    f: jnp.ndarray, K_eff: jnp.ndarray, h: jnp.ndarray, n_steps: int, gate=None
 ) -> jnp.ndarray:
     """
     Classical fixed-step RK4 from ``x0 = 0``.
@@ -164,6 +226,9 @@ def solve_rk4(
         Step size (float64 scalar).
     n_steps : int
         Number of steps (static).
+    gate : Gate, optional
+        Forcing gate (``to_jax_gate``). ``None`` = constant forcing (the
+        ungated code path, unchanged).
 
     Returns
     -------
@@ -172,15 +237,30 @@ def solve_rk4(
     """
     x0 = jnp.zeros_like(f)
 
-    def step(x, _):
-        k1 = rhs(x, K_eff, f)
-        k2 = rhs(x + 0.5 * h * k1, K_eff, f)
-        k3 = rhs(x + 0.5 * h * k2, K_eff, f)
-        k4 = rhs(x + h * k3, K_eff, f)
+    if gate is None:
+        def step(x, _):
+            k1 = rhs(x, K_eff, f)
+            k2 = rhs(x + 0.5 * h * k1, K_eff, f)
+            k3 = rhs(x + 0.5 * h * k2, K_eff, f)
+            k4 = rhs(x + h * k3, K_eff, f)
+            x_new = x + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+            return x_new, x_new
+
+        _, xs = jax.lax.scan(step, x0, None, length=n_steps)
+        return jnp.concatenate([x0[None, :], xs], axis=0)
+
+    def gated_step(x, i):
+        t = i * h
+        tm = t + 0.5 * h
+        k1 = rhs_gated(t, tm, x, K_eff, f, gate)
+        k2 = rhs_gated(tm, tm, x + 0.5 * h * k1, K_eff, f, gate)
+        k3 = rhs_gated(tm, tm, x + 0.5 * h * k2, K_eff, f, gate)
+        k4 = rhs_gated(t + h, tm, x + h * k3, K_eff, f, gate)
         x_new = x + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
         return x_new, x_new
 
-    _, xs = jax.lax.scan(step, x0, None, length=n_steps)
+    steps = jnp.arange(n_steps, dtype=jnp.float64)
+    _, xs = jax.lax.scan(gated_step, x0, steps)
     return jnp.concatenate([x0[None, :], xs], axis=0)
 
 
@@ -191,6 +271,7 @@ def solve_trajectories(
     K: jnp.ndarray,
     h: jnp.ndarray,
     n_steps: int,
+    gate=None,
 ) -> jnp.ndarray:
     """
     Solve every subtype's trajectory.
@@ -209,6 +290,8 @@ def solve_trajectories(
         Step size (float64 scalar).
     n_steps : int
         Number of RK4 steps (static).
+    gate : Gate, optional
+        Forcing gate shared by every subtype. ``None`` = constant forcing.
 
     Returns
     -------
@@ -216,7 +299,15 @@ def solve_trajectories(
         Trajectories of shape (Z, T, B) with ``T = n_steps + 1``.
     """
     K_eff = scalar_K * K + jnp.diag(kappa)
-    return jax.vmap(lambda f: solve_rk4(f, K_eff, h, n_steps))(F)
+    return jax.vmap(lambda f: solve_rk4(f, K_eff, h, n_steps, gate))(F)
+
+
+def _solve_maybe_gated(F, kappa, scalar_K, K, h, n_steps, gate):
+    """``solve_trajectories``, passing ``gate`` only when there is one (keeps the
+    ungated call, and code that patches ``solve_trajectories``, unchanged)."""
+    if gate is None:
+        return solve_trajectories(F, kappa, scalar_K, K, h, n_steps)
+    return solve_trajectories(F, kappa, scalar_K, K, h, n_steps, gate)
 
 
 # ---------------------------------------------------------------------------
@@ -582,6 +673,7 @@ def globals_loss(
     h: jnp.ndarray,
     n_steps: int,
     s_free: Optional[jnp.ndarray] = None,
+    gate: Optional[Gate] = None,
 ) -> jnp.ndarray:
     """
     Loss for the globals step, matching ``theta_s_loss_multi``.
@@ -616,7 +708,7 @@ def globals_loss(
         + 0.5 * lambda_scalar * (log(max(scalar_K, 1e-12)) - log(center))**2
         + lambda_kappa * sum(kappa)``. There is no f penalty.
     """
-    traj = solve_trajectories(F, kappa, scalar_K, K, h, n_steps)
+    traj = _solve_maybe_gated(F, kappa, scalar_K, K, h, n_steps, gate)
     sse = recon_sse(traj, s, beta_full, assign_full, data, h)
     s_sq = s ** 2 if s_free is None else s_free * s ** 2
     scalar_K_safe = jnp.maximum(scalar_K, SCALAR_K_MIN)
@@ -669,6 +761,7 @@ def globals_loss_intercept(
     c_center: jnp.ndarray,
     n_steps: int,
     s_free: Optional[jnp.ndarray] = None,
+    gate: Optional[Gate] = None,
 ) -> jnp.ndarray:
     """
     ``globals_loss`` with a per-biomarker intercept ``c`` fitted jointly.
@@ -679,7 +772,7 @@ def globals_loss_intercept(
     """
     loss = globals_loss(
         s, kappa, scalar_K, F, beta_full, assign_full, shift_data(data, c), K,
-        hyp, h, n_steps=n_steps, s_free=s_free,
+        hyp, h, n_steps=n_steps, s_free=s_free, gate=gate,
     )
     return loss + hyp.lambda_c * jnp.sum((c - c_center) ** 2)
 
@@ -698,6 +791,7 @@ def globals_loss_zsym(
     c_center: jnp.ndarray,
     n_steps: int,
     s_free: Optional[jnp.ndarray] = None,
+    gate: Optional[Gate] = None,
 ) -> jnp.ndarray:
     """
     Globals loss of the symmetric clipping model ``obs_model="zsym"``.
@@ -710,7 +804,7 @@ def globals_loss_zsym(
     """
     return globals_loss_intercept(
         2.0 * s, kappa, scalar_K, -s, F, beta_full, assign_full, data, K,
-        hyp, h, c_center, n_steps=n_steps, s_free=s_free,
+        hyp, h, c_center, n_steps=n_steps, s_free=s_free, gate=gate,
     )
 
 
@@ -726,6 +820,7 @@ def cluster_loss(
     hyp: Hyp,
     h: jnp.ndarray,
     n_steps: int,
+    gate: Optional[Gate] = None,
 ) -> jnp.ndarray:
     """
     Joint loss for every subtype's forcing ``f_z``.
@@ -761,7 +856,7 @@ def cluster_loss(
     ``lambda_f * sum(f_z)`` terms for empty ones), and its gradient for
     ``f_z`` equals the per-subtype gradient.
     """
-    traj = solve_trajectories(F, kappa, scalar_K, K, h, n_steps)
+    traj = _solve_maybe_gated(F, kappa, scalar_K, K, h, n_steps, gate)
     sse = recon_sse(traj, s, beta_full, assign_full, data, h)
     return sse + hyp.lambda_f * jnp.sum(F)
 

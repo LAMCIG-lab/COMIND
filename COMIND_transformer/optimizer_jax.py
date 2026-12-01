@@ -82,26 +82,35 @@ class _KappaLayout:
 
     ``kappa_mode``: "per_region" (default) fits one kappa_b >= 0 per biomarker;
     "shared" fits one kappa used for every biomarker (gradient = sum over b);
-    "off" holds kappa at 0. ``scalar_K_fixed`` (None = free) holds scalar_K at
-    that value with equal bounds. The block is ``n_kappa`` kappa entries then
-    scalar_K.
+    "off" holds kappa at 0. ``kappa_mask`` (B,) bool, optional, limits
+    "shared" / "off" to the True entries; False entries keep their own free
+    kappa_b (None = every entry, the original behavior). ``scalar_K_fixed``
+    (None = free) holds scalar_K at that value with equal bounds. The block is
+    ``n_kappa`` kappa entries then scalar_K; for "shared" the kappa entries
+    are the free (unmasked) kappa_b in order, then the shared value.
     """
 
     def __init__(self, B, kappa_guess, scalar_K_guess, kappa_mode="per_region",
-                 scalar_K_fixed=None):
+                 scalar_K_fixed=None, kappa_mask=None):
         if kappa_mode not in KAPPA_MODES:
             raise ValueError(f"kappa_mode must be one of {KAPPA_MODES}, got {kappa_mode!r}")
         self.B = int(B)
         self.mode = kappa_mode
         kg = np.asarray(kappa_guess, dtype=float).ravel()
+        m = (np.ones(self.B, dtype=bool) if kappa_mask is None
+             else np.asarray(kappa_mask, dtype=bool).ravel())
+        if m.shape != (self.B,):
+            raise ValueError(f"kappa_mask must have shape ({self.B},), got {m.shape}")
+        self.mask = m
         if kappa_mode == "shared":
-            self.n_kappa = 1
-            k_x0 = [float(np.mean(kg))]
-            k_bounds = [(0.0, np.inf)]
+            self.n_kappa = int((~m).sum()) + 1
+            shared0 = float(np.mean(kg[m])) if m.any() else 0.0
+            k_x0 = kg[~m].tolist() + [shared0]
+            k_bounds = [(0.0, np.inf)] * self.n_kappa
         elif kappa_mode == "off":
             self.n_kappa = self.B
-            k_x0 = [0.0] * self.B
-            k_bounds = [(0.0, 0.0)] * self.B
+            k_x0 = np.where(m, 0.0, kg).tolist()
+            k_bounds = [(0.0, 0.0) if mb else (0.0, np.inf) for mb in m]
         else:
             self.n_kappa = self.B
             k_x0 = kg.tolist()
@@ -118,13 +127,19 @@ class _KappaLayout:
     def unpack(self, block):
         """``(kappa (B,), scalar_K)`` from the block."""
         k = np.asarray(block[: self.n_kappa], dtype=float)
-        kappa = np.full(self.B, float(k[0])) if self.mode == "shared" else k.copy()
+        if self.mode == "shared":
+            kappa = np.empty(self.B)
+            kappa[self.mask] = float(k[-1])
+            kappa[~self.mask] = k[:-1]
+        else:
+            kappa = k.copy()
         return kappa, float(block[self.n_kappa])
 
     def grad(self, gk, gK):
         """Block gradient from the per-biomarker kappa gradient and the scalar_K one."""
         gk = np.asarray(gk, dtype=np.float64).ravel()
-        gk = np.array([gk.sum()]) if self.mode == "shared" else gk
+        if self.mode == "shared":
+            gk = np.concatenate([gk[~self.mask], [gk[self.mask].sum()]])
         return np.concatenate([gk, np.atleast_1d(np.asarray(gK, dtype=np.float64))])
 
 
@@ -220,6 +235,7 @@ def solve_trajectories_jax(
     scalar_K: float,
     K: np.ndarray,
     t_span: np.ndarray,
+    gate=None,
 ):
     """
     Solve every subtype trajectory with ``_traj_jit``.
@@ -235,6 +251,8 @@ def solve_trajectories_jax(
         Shape (B, B).
     t_span : np.ndarray
         Uniform grid starting at 0.
+    gate : utils.GateSpec or jax_core.Gate, optional
+        Forcing gate. ``None`` = constant forcing.
 
     Returns
     -------
@@ -249,6 +267,7 @@ def solve_trajectories_jax(
         jc.f64(K),
         h,
         n_steps=n_steps,
+        gate=jc.to_jax_gate(gate),
     )
 
 
@@ -282,11 +301,15 @@ def fit_theta_globals_jax(
     info: Optional[dict] = None,
     kappa_mode: str = "per_region",
     scalar_K_fixed: Optional[float] = None,
+    kappa_mask: Optional[np.ndarray] = None,
+    gate=None,
 ) -> tuple:
     """
     JAX version of ``fit_theta_globals``: fit (s, kappa, scalar_K) with exact gradients.
 
-    ``kappa_mode`` / ``scalar_K_fixed``: see ``_KappaLayout`` (defaults = unchanged fit).
+    ``kappa_mode`` / ``scalar_K_fixed`` / ``kappa_mask``: see ``_KappaLayout``
+    (defaults = unchanged fit). ``gate`` (``utils.GateSpec``, optional): forcing
+    gate used by every solve here (None = constant forcing).
 
     Parameters
     ----------
@@ -334,7 +357,9 @@ def fit_theta_globals_jax(
             )
     s_guess[~s_mask_bool] = 1.0
 
-    lay = _KappaLayout(n_biomarkers, kappa_guess, scalar_K_guess, kappa_mode, scalar_K_fixed)
+    lay = _KappaLayout(n_biomarkers, kappa_guess, scalar_K_guess, kappa_mode, scalar_K_fixed,
+                       kappa_mask)
+    G = jc.to_jax_gate(gate)
     x0 = np.concatenate([s_guess, lay.x0])
     bounds = (
         [
@@ -373,6 +398,7 @@ def fit_theta_globals_jax(
             h,
             n_steps=n_steps,
             s_free=s_free,
+            gate=G,
         )
         grad = np.concatenate([np.asarray(gs, dtype=np.float64), lay.grad(gk, gK)])
         return guard.check(float(loss), grad)
@@ -391,7 +417,7 @@ def fit_theta_globals_jax(
     kappa_fit, scalar_K_fit = lay.unpack(result.x[B:])
 
     traj = jc._traj_jit(
-        F, jc.f64(kappa_fit), jc.f64(scalar_K_fit), K_j, h, n_steps=n_steps
+        F, jc.f64(kappa_fit), jc.f64(scalar_K_fit), K_j, h, n_steps=n_steps, gate=G
     )
     if info is not None:
         info.update(nfev=result.nfev, nit=result.nit, message=str(result.message),
@@ -430,6 +456,8 @@ def fit_theta_globals_intercept_jax(
     info: Optional[dict] = None,
     kappa_mode: str = "per_region",
     scalar_K_fixed: Optional[float] = None,
+    kappa_mask: Optional[np.ndarray] = None,
+    gate=None,
 ) -> tuple:
     """
     ``fit_theta_globals_jax`` plus a per-biomarker intercept ``c``.
@@ -468,7 +496,8 @@ def fit_theta_globals_intercept_jax(
     c_guess = np.clip(c_guess, c_bounds[:, 0], c_bounds[:, 1])
     c_center = np.zeros(B) if c_center is None else np.asarray(c_center, dtype=float).ravel()
 
-    lay = _KappaLayout(B, kappa_guess, scalar_K_guess, kappa_mode, scalar_K_fixed)
+    lay = _KappaLayout(B, kappa_guess, scalar_K_guess, kappa_mode, scalar_K_fixed, kappa_mask)
+    G = jc.to_jax_gate(gate)
     nb = B + lay.size  # start of c
     x0 = np.concatenate([s_guess, lay.x0, c_guess])
     bounds = (
@@ -511,6 +540,7 @@ def fit_theta_globals_intercept_jax(
             c_center_j,
             n_steps=n_steps,
             s_free=s_free,
+            gate=G,
         )
         grad = np.concatenate([
             np.asarray(gs, dtype=np.float64), lay.grad(gk, gK), np.asarray(gc, dtype=np.float64),
@@ -526,7 +556,8 @@ def fit_theta_globals_intercept_jax(
     kappa_fit, scalar_K_fit = lay.unpack(result.x[B:nb])
     c_fit = np.asarray(result.x[nb:], dtype=float).copy()
 
-    traj = jc._traj_jit(F, jc.f64(kappa_fit), jc.f64(scalar_K_fit), K_j, h, n_steps=n_steps)
+    traj = jc._traj_jit(F, jc.f64(kappa_fit), jc.f64(scalar_K_fit), K_j, h, n_steps=n_steps,
+                        gate=G)
     if info is not None:
         info.update(nfev=result.nfev, nit=result.nit, message=str(result.message),
                     nonfinite=guard.count)
@@ -560,6 +591,8 @@ def fit_theta_globals_zsym_jax(
     info: Optional[dict] = None,
     kappa_mode: str = "per_region",
     scalar_K_fixed: Optional[float] = None,
+    kappa_mask: Optional[np.ndarray] = None,
+    gate=None,
 ) -> tuple:
     """
     Globals step of the symmetric clipping model (``jax_core.globals_loss_zsym``).
@@ -585,7 +618,8 @@ def fit_theta_globals_zsym_jax(
     s_mask_bool = resolve_s_mask(B, fit_s, s_mask)
     s_guess = np.asarray(s_guess, dtype=float).ravel().copy()
     s_guess[~s_mask_bool] = 1.0
-    lay = _KappaLayout(B, kappa_guess, scalar_K_guess, kappa_mode, scalar_K_fixed)
+    lay = _KappaLayout(B, kappa_guess, scalar_K_guess, kappa_mode, scalar_K_fixed, kappa_mask)
+    G = jc.to_jax_gate(gate)
     x0 = np.concatenate([s_guess, lay.x0])
     bounds = (
         [
@@ -624,6 +658,7 @@ def fit_theta_globals_zsym_jax(
             c_center_j,
             n_steps=n_steps,
             s_free=s_free,
+            gate=G,
         )
         grad = np.concatenate([np.asarray(gs, dtype=np.float64), lay.grad(gk, gK)])
         return guard.check(float(loss), grad)
@@ -636,7 +671,8 @@ def fit_theta_globals_zsym_jax(
     s_fit[~s_mask_bool] = 1.0
     kappa_fit, scalar_K_fit = lay.unpack(result.x[B:])
 
-    traj = jc._traj_jit(F, jc.f64(kappa_fit), jc.f64(scalar_K_fit), K_j, h, n_steps=n_steps)
+    traj = jc._traj_jit(F, jc.f64(kappa_fit), jc.f64(scalar_K_fit), K_j, h, n_steps=n_steps,
+                        gate=G)
     if info is not None:
         info.update(nfev=result.nfev, nit=result.nit, message=str(result.message),
                     nonfinite=guard.count)
@@ -663,12 +699,14 @@ def fit_theta_cluster_all_jax(
     packed: Optional[tuple] = None,
     info: Optional[dict] = None,
     f_mask: Optional[np.ndarray] = None,
+    gate=None,
 ) -> List[np.ndarray]:
     """
     Fit every subtype's forcing ``f_z`` jointly (separable; see ``jax_core.cluster_loss``).
 
     ``f_mask`` (B,) bool, optional: False entries are held at f = 0 in every
     non-empty subtype (bounds (0, 0)). None = every entry free (unchanged fit).
+    ``gate`` (``utils.GateSpec``, optional): forcing gate (None = constant forcing).
 
     Parameters
     ----------
@@ -738,6 +776,7 @@ def fit_theta_cluster_all_jax(
     assign_full = jc.pad_assignments(assignments, P)
     K_j = jc.f64(K)
     hyp = jc.make_hyp(lambda_f=lambda_f)
+    G = jc.to_jax_gate(gate)
     guard = _Guard("fit_theta_cluster_all_jax")
 
     def objective(params):
@@ -753,6 +792,7 @@ def fit_theta_cluster_all_jax(
             hyp,
             h,
             n_steps=n_steps,
+            gate=G,
         )
         return guard.check(float(loss), np.asarray(g, dtype=np.float64).ravel())
 
@@ -973,6 +1013,7 @@ def update_assignments_hard_jax(
     X_preds=None,
     *,
     packed: Optional[tuple] = None,
+    gate=None,
 ) -> np.ndarray:
     """
     Hard E-step: argmin of ``sse_matrix_jax`` over subtypes for each real patient.
@@ -999,7 +1040,7 @@ def update_assignments_hard_jax(
     n_patients = len(beta)
     packed = _get_packed(packed, X_obs, obs_weight, dt, ids, cog, n_patients)
     if X_preds is None:
-        X_preds = solve_trajectories_jax(cluster_f, kappa, scalar_K, K, t_span)
+        X_preds = solve_trajectories_jax(cluster_f, kappa, scalar_K, K, t_span, gate=gate)
     sse = _sse_matrix_np(
         packed, beta, X_preds, s, t_span, cluster_cog_a, cluster_cog_b,
         lambda_cog, n_patients,
@@ -1047,6 +1088,7 @@ def update_assignments_joint_grid_jax(
     X_preds=None,
     *,
     packed: Optional[tuple] = None,
+    gate=None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     JAX version of ``assignments.update_assignments_joint_grid``.
@@ -1084,7 +1126,7 @@ def update_assignments_joint_grid_jax(
     P = meta["P"]
     h, _ = _grid(t_span)
     if X_preds is None:
-        X_preds = solve_trajectories_jax(cluster_f, kappa, scalar_K, K, t_span)
+        X_preds = solve_trajectories_jax(cluster_f, kappa, scalar_K, K, t_span, gate=gate)
     traj = trajectories_to_jax(X_preds)
     A, b = _stack_cog(cluster_cog_a, cluster_cog_b, traj.shape[0], data.cog.shape[1])
 
@@ -1129,6 +1171,7 @@ def update_assignments_jitter_jax(
     X_preds=None,
     *,
     packed: Optional[tuple] = None,
+    gate=None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Sample assignments from ``softmax(-SSE / temperature)``.
@@ -1164,7 +1207,7 @@ def update_assignments_jitter_jax(
     n_subtypes = len(cluster_f)
     packed = _get_packed(packed, X_obs, obs_weight, dt, ids, cog, n_patients)
     if X_preds is None:
-        X_preds = solve_trajectories_jax(cluster_f, kappa, scalar_K, K, t_span)
+        X_preds = solve_trajectories_jax(cluster_f, kappa, scalar_K, K, t_span, gate=gate)
     sse = _sse_matrix_np(
         packed, beta, X_preds, s, t_span, cluster_cog_a, cluster_cog_b,
         0.0, n_patients,

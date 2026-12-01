@@ -29,7 +29,8 @@ def json_safe(obj: Any) -> Any:
 
 
 def _trajectories(est) -> np.ndarray:
-    return np.asarray(solve_trajectories_jax(est.cluster_f, est.final_kappa, est.final_scalar_K, est.K, est.t_span))
+    return np.asarray(solve_trajectories_jax(est.cluster_f, est.final_kappa, est.final_scalar_K, est.K, est.t_span,
+                                             gate=est._gate()))
 
 
 def model_x(est, patients, beta, subtype) -> np.ndarray:

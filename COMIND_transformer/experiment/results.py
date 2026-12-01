@@ -98,7 +98,7 @@ def load_trial(study_dir: str, number: int) -> Trial:
 def trajectories(est: SubtypingEM, z_scale: bool = False) -> Tuple[np.ndarray, np.ndarray]:
     """``(t_span, traj)`` with traj (Z, T, B): ODE x in [0, 1] (default), or c + s x on the z scale."""
     x = np.asarray(solve_trajectories_jax(est.cluster_f, est.final_kappa, est.final_scalar_K,
-                                          est.K, est.t_span))
+                                          est.K, est.t_span, gate=est._gate()))
     if not z_scale:
         return est.t_span, x
     B = x.shape[2]

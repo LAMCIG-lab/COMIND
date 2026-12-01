@@ -21,6 +21,7 @@ from .utils import (
     beta_upper_from_followup,
     interp_uniform,
     make_beta_grid,
+    ode_rhs_on_grid,
     solve_system,
     split_observed,
 )
@@ -93,17 +94,18 @@ def _hermite_nodes(n_gh):
     return u, np.log(w) + u ** 2
 
 
-def _dxdt_from_traj(x, f, K_eff):
-    """ODE right-hand side on the trajectory grid: ``(1-x)(K_eff x + f)``."""
-    f = np.asarray(f, dtype=np.float64).ravel()
-    return (1.0 - x) * (K_eff @ x + f[:, None])
+def _dxdt_from_traj(x, f, K_eff, t_span=None, gate=None):
+    """ODE right-hand side on the trajectory grid: ``(1-x)(K_eff x + f g(t))``."""
+    return ode_rhs_on_grid(x, f, K_eff, t_span, gate)
 
 
-def subtype_trajs_and_dxdt(cluster_f, K, t_span, scalar_K, kappa, ode_method="LSODA", trajs=None):
+def subtype_trajs_and_dxdt(cluster_f, K, t_span, scalar_K, kappa, ode_method="LSODA", trajs=None,
+                           gate=None):
     """Per-subtype (trajectory, dx/dt) on ``t_span``, both (B, T).
 
     ``trajs`` (per-subtype (B, T)) replaces the solve with ``ode_method``; dx/dt is
-    then taken from the ODE right-hand side on those trajectories.
+    then taken from the ODE right-hand side on those trajectories. ``gate``
+    (``utils.GateSpec``, optional) gates the forcing in both.
     """
     n_biomarkers = np.ravel(cluster_f[0]).shape[0]
     kappa_arr = np.zeros(n_biomarkers) if kappa is None else np.asarray(kappa, dtype=np.float64)
@@ -115,11 +117,12 @@ def subtype_trajs_and_dxdt(cluster_f, K, t_span, scalar_K, kappa, ode_method="LS
         f = np.ravel(cluster_f[z]).astype(np.float64)
         x = np.asarray(
             given[z] if given is not None
-            else solve_system(x0, f, K, t_span, scalar_K, kappa, ode_method=ode_method),
+            else solve_system(x0, f, K, t_span, scalar_K, kappa, ode_method=ode_method,
+                              gate=gate),
             dtype=np.float64,
         )
         trajs.append(x)
-        dxdts.append(_dxdt_from_traj(x, f, K_eff))
+        dxdts.append(_dxdt_from_traj(x, f, K_eff, t_span, gate))
     return trajs, dxdts
 
 
@@ -311,6 +314,7 @@ def subject_logliks_cvic(
     verbose=0,
     trajs=None,
     dxdts=None,
+    gate=None,
 ):
     """
     Predictive log density of each held-out patient, subtype and β marginalized.
@@ -344,7 +348,7 @@ def subject_logliks_cvic(
 
     if trajs is None or dxdts is None:
         trajs, dxdts = subtype_trajs_and_dxdt(
-            cluster_f, K, t_span, scalar_K, kappa, ode_method=ode_method
+            cluster_f, K, t_span, scalar_K, kappa, ode_method=ode_method, gate=gate,
         )
     traj_slopes = [np.diff(tr, axis=1) / np.diff(t_span) for tr in trajs]
     dx_slopes = [np.diff(dx, axis=1) / np.diff(t_span) for dx in dxdts]

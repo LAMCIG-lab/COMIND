@@ -11,9 +11,9 @@ from .optimizer_beta import reconstruction_sse
 from .utils import interp_uniform, solve_system
 
 
-def precompute_trajectories(cluster_f, K, t_span, scalar_K, kappa, ode_method="LSODA"):
+def precompute_trajectories(cluster_f, K, t_span, scalar_K, kappa, ode_method="LSODA", gate=None):
     """
-    Solve the ODE once per subtype.
+    Solve the ODE once per subtype (``gate``: optional ``utils.GateSpec``).
 
     Returns
     -------
@@ -25,7 +25,7 @@ def precompute_trajectories(cluster_f, K, t_span, scalar_K, kappa, ode_method="L
     return [
         solve_system(
             x0, np.ravel(cluster_f[z]), K, t_span, scalar_K, kappa,
-            ode_method=ode_method,
+            ode_method=ode_method, gate=gate,
         )
         for z in range(len(cluster_f))
     ]
