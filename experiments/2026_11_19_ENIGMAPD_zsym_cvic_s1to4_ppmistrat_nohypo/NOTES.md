@@ -29,3 +29,8 @@ Z=3 has a higher CVIC than Z=2) and saves every figure into `figures/notebook/` 
 Job IDs: `jobs_chain.txt`.
 
 Launched 2026-11-19 09:57: workers 249837-249841, rescore 249842-249846, select_z 249847, postrun 249848.
+
+## PPMI feature export (2026-12-03)
+`export_ppmi_comind_features.py` -> `ppmi_comind_features/`: the PPMI PD and prodromal CSVs with COMIND columns
+appended (hard placement, `transform_soft` per-subtype beta / proba / LSE, CVIC posterior, disease time per row),
+for NSD-stage prediction models. Hyposmia placed out-of-sample. Column guide: `ppmi_comind_features/COLUMNS.md`.

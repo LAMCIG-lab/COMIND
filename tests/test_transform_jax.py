@@ -111,6 +111,16 @@ def test_transform_soft_matches_numpy_layout(per_timepoint):
     np.testing.assert_array_equal(em.assignment_probabilities_, proba)
     assert em.assignment_probabilities_.shape == probs_np.shape
 
+    # proba = softmax(-lse / T) on both backends; n_obs counts finite values (subject or visit).
+    n_obs = [np.isfinite(np.asarray(p["X_obs"], float)).sum(axis=1) for p in X]
+    n_obs = np.concatenate(n_obs) if per_timepoint else np.array([v.sum() for v in n_obs])
+    for res in (ref, out):
+        lse = np.column_stack([res[f"lse_{z + 1}"] for z in range(em.n_subtypes)])
+        recon = np.array([em._softmax_from_lse(r, 0.5) for r in lse])
+        pr = np.column_stack([res[f"proba_{z + 1}"] for z in range(em.n_subtypes)])
+        np.testing.assert_allclose(recon, pr, atol=1e-12)
+        np.testing.assert_array_equal(res["n_obs"], n_obs)
+
     assert np.mean(out["subtype"] == ref["subtype"]) >= 0.95
     assert np.mean(out["subtype_best"] == ref["subtype_best"]) >= 0.9
     for z in range(em.n_subtypes):

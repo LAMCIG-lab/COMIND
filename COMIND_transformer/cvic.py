@@ -305,6 +305,7 @@ def subject_logliks_cvic(
     verbose=0,
     trajs=None,
     dxdts=None,
+    return_terms=False,
 ):
     """
     Predictive log density of each held-out patient, subtype and β marginalized.
@@ -325,6 +326,14 @@ def subject_logliks_cvic(
     ndarray, shape (n_patients,)
         ``ℓ_i = logsumexp_z (log π_z + log ∫ e^{g_iz} dβ)``. A patient with
         no observed entries scores 0.
+    terms : dict, only with ``return_terms=True``
+        Per patient and subtype, each (n_patients, Z): ``log_lik`` (the
+        ``log ∫ e^{g_iz} dβ`` above; ``-inf`` for an empty subtype, NaN for a
+        patient with no observations), ``beta_map`` (β maximizing ``g_iz``,
+        KDE prior included) and ``beta_curv`` (Gauss–Newton curvature of
+        ``-g_iz`` there, so the Laplace posterior SD of β is
+        ``1 / sqrt(beta_curv)``). The subtype posterior is
+        ``softmax_z(log π_z + log_lik)``.
     """
     n = len(patients)
     log_pi = np.asarray(log_pi, dtype=np.float64).ravel()
@@ -348,6 +357,7 @@ def subject_logliks_cvic(
         caps = beta_upper_from_followup([p["dt"] for p in patients], t_max)
 
     out = np.zeros(n, dtype=np.float64)
+    terms = {k: np.full((n, n_subtypes), np.nan) for k in ("log_lik", "beta_map", "beta_curv")}
     iterable = patients
     if verbose:
         try:
@@ -366,15 +376,16 @@ def subject_logliks_cvic(
         for z in range(n_subtypes):
             if not np.isfinite(log_pi[z]):
                 continue
-            L[z], _, _ = log_integrate_beta(
+            L[z], terms["beta_map"][i, z], terms["beta_curv"][i, z] = log_integrate_beta(
                 y, dt, mask, trajs[z], dxdts[z], s, c, sigma, t_span,
                 beta_train, kde_bandwidth, beta_var, t_max, n_beta_grid,
                 n_gh=n_gh, cap=cap_i,
                 traj_slopes=traj_slopes[z], dx_slopes=dx_slopes[z],
                 u=u, log_w=log_w,
             )
+        terms["log_lik"][i] = L
         out[i] = float(logsumexp(log_pi + L))
-    return out
+    return (out, terms) if return_terms else out
 
 
 def two_way_tau(X):

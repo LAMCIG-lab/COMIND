@@ -263,3 +263,38 @@ def test_fit_stores_empirical_cvic_quantities_and_scores_held_out():
     raw = pats[0]["X_obs"].copy()
     em.subject_loglik_cvic([pats[0]], n_gh=8)
     np.testing.assert_array_equal(pats[0]["X_obs"], raw)
+
+
+@pytest.mark.parametrize("per_timepoint", [False, True])
+def test_transform_soft_posterior_matches_cvic_terms(per_timepoint):
+    from scipy.special import logsumexp
+
+    pats, K = _toy_patients()
+    B = K.shape[0]
+    em = SubtypingEM(
+        K=K, n_subtypes=2, t_max=12.0, step=0.1, max_iter=2, verbose=0, backend="numpy",
+        theta_solver_stages=("lbfgs_approx",), rng=np.random.default_rng(1),
+        initial_s=np.ones(B), initial_scalar_K=0.2, initial_kappa=np.zeros(B),
+        initial_f=np.full(B, 0.05),
+    )
+    em.fit(pats)
+    X = pats[:5] + [{**pats[0], "X_obs": np.full_like(pats[0]["X_obs"], np.nan)}]
+    ll, terms = em.subject_loglik_cvic(X, return_terms=True)
+    np.testing.assert_array_equal(ll, em.subject_loglik_cvic(X))   # default output unchanged
+    log_pi = em.log_subtype_prior_
+    np.testing.assert_allclose(ll[:5], logsumexp(log_pi + terms["log_lik"][:5], axis=1))
+
+    out = em.transform_soft(X, use_cognitive_prior=False, per_timepoint=per_timepoint, posterior=True)
+    base = em.transform_soft(X, use_cognitive_prior=False, per_timepoint=per_timepoint)
+    for k in base.dtype.names:   # posterior only appends fields
+        if k != "id":
+            np.testing.assert_array_equal(out[k], base[k])
+    rows = out["patient_idx"] if per_timepoint else np.arange(len(X))
+    post = np.column_stack([out["post_1"], out["post_2"]])
+    ok = rows < 5
+    np.testing.assert_allclose(post[ok].sum(axis=1), 1.0, atol=1e-12)
+    expect = np.exp(log_pi + terms["log_lik"] - ll[:, None])
+    np.testing.assert_allclose(post[ok], expect[rows[ok]], atol=1e-10)
+    np.testing.assert_allclose(out["beta_map_1"][ok], terms["beta_map"][rows[ok], 0])
+    np.testing.assert_allclose(out["beta_sd_2"][ok], 1.0 / np.sqrt(terms["beta_curv"][rows[ok], 1]))
+    assert np.all(np.isnan(post[~ok])) and np.all(np.isnan(out["loglik"][~ok]))

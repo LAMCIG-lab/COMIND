@@ -842,6 +842,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         use_cognitive_prior: bool = True,
         temperature: float = 1.0,
         per_timepoint: bool = False,
+        posterior: bool = False,
     ) -> np.ndarray:
         """
         Per-patient beta under each subtype, plus softmax probabilities from LSE.
@@ -864,9 +865,26 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
 
         Returns a structured array with fields:
           beta, subtype, subtype_best,
-          beta_1 .. beta_K, proba_1 .. proba_K
-        (1-indexed subtype columns). With ``per_timepoint=True`` also:
+          beta_1 .. beta_K, proba_1 .. proba_K, lse_1 .. lse_K, n_obs
+        (1-indexed subtype columns). ``lse_z`` is the LSE the probabilities
+        were computed from (subject: reconstruction LSE at ``beta_z`` with the
+        subtype fixed; per visit: that visit's residual at the joint beta), so
+        ``proba`` can be recomputed at another temperature. ``n_obs`` is the
+        number of observed (finite) values behind it (subject or visit).
+        With ``per_timepoint=True`` also:
           patient_idx, visit, t_obs, id.
+
+        ``posterior=True`` adds the calibrated subject-level quantities of the
+        CVIC likelihood (``subject_loglik_cvic``: training residual σ̂ per
+        biomarker, empirical subtype prior π, KDE prior on β from the training
+        shifts, β integrated out per subtype), repeated on every visit row
+        when ``per_timepoint``:
+          post_1 .. post_K   P(subtype | data) = softmax(log π_z + log ∫ p(y | β, z) p(β) dβ)
+          beta_map_1 .. K    MAP β with the subtype fixed (KDE prior included)
+          beta_sd_1 .. K     Laplace posterior SD of β with the subtype fixed
+          loglik             predictive log density (β and z marginalized)
+        Unlike ``proba_*`` (temperature on an unscaled LSE), ``post_*`` needs
+        no temperature. NaN for a subject with no observed values.
 
         Uses the JAX implementation (``_transform_soft_jax``) when
         ``transform_backend="jax"`` and the NumPy/LSODA one otherwise.
@@ -875,13 +893,42 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             raise RuntimeError("fit() must be called before transform_soft()")
         if temperature <= 0:
             raise ValueError(f"temperature must be > 0, got {temperature}")
+        X_raw = X
         X = self._shift_patients(X)
         impl = (
             self._transform_soft_jax
             if self._transform_backend_resolved() == "jax"
             else self._transform_soft_numpy
         )
-        return impl(X, use_cognitive_prior, temperature, per_timepoint)
+        results = impl(X, use_cognitive_prior, temperature, per_timepoint)
+        if posterior:
+            results = self._append_soft_posterior(results, X_raw, per_timepoint)
+        return results
+
+    def _append_soft_posterior(self, results: np.ndarray, X: list, per_timepoint: bool) -> np.ndarray:
+        """``post_*``, ``beta_map_*``, ``beta_sd_*`` and ``loglik`` (see ``transform_soft``)."""
+        from scipy.special import softmax
+
+        loglik, terms = self.subject_loglik_cvic(X, return_terms=True)
+        log_pi = np.asarray(self.log_subtype_prior_, dtype=float).ravel()
+        empty = ~np.isfinite(terms["log_lik"]).any(axis=1)
+        post = softmax(log_pi[None, :] + np.where(empty[:, None], 0.0, terms["log_lik"]), axis=1)
+        post[empty] = np.nan
+        with np.errstate(divide="ignore", invalid="ignore"):
+            beta_sd = 1.0 / np.sqrt(terms["beta_curv"])
+        loglik = np.where(empty, np.nan, loglik)
+        rows = results["patient_idx"] if per_timepoint else np.arange(len(X))
+        Z = self.n_subtypes
+        new = [(f"post_{z + 1}", post[:, z]) for z in range(Z)]
+        new += [(f"beta_map_{z + 1}", terms["beta_map"][:, z]) for z in range(Z)]
+        new += [(f"beta_sd_{z + 1}", beta_sd[:, z]) for z in range(Z)]
+        new += [("loglik", loglik)]
+        out = np.zeros(len(results), dtype=results.dtype.descr + [(k, "f8") for k, _ in new])
+        for k in results.dtype.names:
+            out[k] = results[k]
+        for k, v in new:
+            out[k] = v[rows]
+        return out
 
     def _soft_cog_lists(self):
         """Per-subtype cognitive slopes and intercepts as lists."""
@@ -911,6 +958,9 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             dtype.append((f"beta_{z + 1}", "f8"))
         for z in range(self.n_subtypes):
             dtype.append((f"proba_{z + 1}", "f8"))
+        for z in range(self.n_subtypes):
+            dtype.append((f"lse_{z + 1}", "f8"))
+        dtype.append(("n_obs", "i4"))
         n_rows = (
             sum(np.asarray(p["dt"]).reshape(-1).size for p in X)
             if per_timepoint else len(X)
@@ -926,14 +976,16 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         return proba
 
     @staticmethod
-    def _write_soft_row(results, row, beta, subtype, subtype_best, beta_by_z, proba,
+    def _write_soft_row(results, row, beta, subtype, subtype_best, beta_by_z, proba, lse, n_obs,
                         patient_idx=None, visit=None, t_obs=None, pid=None):
         results[row]["beta"] = float(beta)
         results[row]["subtype"] = int(subtype)
         results[row]["subtype_best"] = int(subtype_best)
+        results[row]["n_obs"] = int(n_obs)
         for z in range(len(beta_by_z)):
             results[row][f"beta_{z + 1}"] = float(beta_by_z[z])
             results[row][f"proba_{z + 1}"] = float(proba[z])
+            results[row][f"lse_{z + 1}"] = float(lse[z])
         if patient_idx is not None:
             results[row]["patient_idx"] = int(patient_idx)
             results[row]["visit"] = int(visit)
@@ -983,6 +1035,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             tqdm(X, desc="Estimating per-subtype beta and probabilities")
         ):
             X_obs_i, obs_weight_i = self._split_weighted(p["X_obs"])
+            n_obs_t = np.isfinite(np.asarray(p["X_obs"], dtype=float)).sum(axis=1)
             dt_i = np.asarray(p["dt"], dtype=float).reshape(-1)
             cog_i = p["cog"]
             if cog_i.ndim == 1:
@@ -1099,6 +1152,8 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                         int(np.argmax(proba)),
                         beta_by_z,
                         proba,
+                        lse_t,
+                        n_obs_t[t],
                         patient_idx=idx,
                         visit=t,
                         t_obs=t_obs[t],
@@ -1114,6 +1169,8 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                     int(np.argmax(proba)),
                     beta_by_z,
                     proba,
+                    lse_by_z,
+                    n_obs_t.sum(),
                 )
 
         self.beta_val = beta_val
@@ -1152,7 +1209,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         beta_grid = make_beta_grid(self.t_max, self.n_beta_grid)
         _, h, _ = jc.grid_from_t_span(self.t_span)
         return dict(
-            n_patients=n_patients, n_rows=len(dt), dts=dts,
+            n_patients=n_patients, n_rows=len(dt), dts=dts, X_raw=X_raw,
             X_obs=X_obs, obs_weight=obs_weight, dt=dt, ids=ids, cog=cog,
             packed=(data, meta), traj=traj, cog_a=cog_a, cog_b=cog_b,
             A=jc.f64(A), b=jc.f64(b), s=jc.f64(np.ravel(self.final_s)), h=jc.f64(h),
@@ -1292,6 +1349,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         beta_joint = self._transform_jax_refine(st, beta0, best_z)
 
         results = self._soft_results(X, per_timepoint)
+        n_obs_rows = np.isfinite(np.asarray(st["X_raw"], dtype=float)).sum(axis=1)
         if per_timepoint:
             row_sse = np.asarray(jc._sse_rows_jit(
                 st["traj"], st["s"], jc.pad_beta(beta_joint, P), data,
@@ -1304,7 +1362,8 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                     proba = self._softmax_from_lse(row_sse[row], temperature)
                     self._write_soft_row(
                         results, row, beta_joint[idx], best_z[idx], int(np.argmax(proba)),
-                        beta_by_z[idx], proba, patient_idx=idx, visit=t,
+                        beta_by_z[idx], proba, row_sse[row], n_obs_rows[row],
+                        patient_idx=idx, visit=t,
                         t_obs=dt_i[t] + beta_joint[idx], pid=pid,
                     )
                     row += 1
@@ -1313,7 +1372,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 proba = self._softmax_from_lse(lse_by_z[idx], temperature)
                 self._write_soft_row(
                     results, idx, beta_joint[idx], best_z[idx], int(np.argmax(proba)),
-                    beta_by_z[idx], proba,
+                    beta_by_z[idx], proba, lse_by_z[idx], n_obs_rows[st["ids"] == idx].sum(),
                 )
 
         self.beta_val = beta_joint
@@ -2500,7 +2559,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             self.final_kappa, ode_method=self.ode_method,
         )
 
-    def subject_loglik_cvic(self, X: list, n_gh: int = 15) -> np.ndarray:
+    def subject_loglik_cvic(self, X: list, n_gh: int = 15, return_terms: bool = False):
         """
         Predictive log density of each subject in ``X``, β and z marginalized.
 
@@ -2511,6 +2570,9 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         Returns
         -------
         ndarray, shape (len(X),)
+            With ``return_terms=True``, ``(loglik, terms)``: the per-subtype
+            ``log_lik`` / ``beta_map`` / ``beta_curv`` arrays of
+            ``cvic.subject_logliks_cvic``.
         """
         if not hasattr(self, "sigma_sq_") or not hasattr(self, "cluster_f"):
             raise RuntimeError("fit() must be called before subject_loglik_cvic()")
@@ -2536,6 +2598,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             verbose=self.verbose,
             trajs=getattr(self, "_cvic_trajs_", None),
             dxdts=getattr(self, "_cvic_dxdts_", None),
+            return_terms=return_terms,
         )
 
     def score_cvic(self, X: list, n_gh: int = 15) -> float:
