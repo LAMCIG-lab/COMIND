@@ -681,7 +681,7 @@ def test_no_recompiles():
             return {name: fn._cache_size() for name, fn in jc.JITTED_FUNCTIONS.items()}
 
         sizes = cache_sizes()
-        expected = {name: 0 if name in jc.TRANSFORM_ONLY_JITTED else 1
+        expected = {name: 0 if name in jc.TRANSFORM_ONLY_JITTED + jc.PULSE_ONLY_JITTED else 1
                     for name in jc.JITTED_FUNCTIONS}
         assert sizes == expected, sizes
 

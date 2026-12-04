@@ -29,6 +29,7 @@ experiment_pipeline/**/results/
 experiment_pipeline/**/logs/
 experiment_pipeline/pd_all/
 *.md
+!/CLAUDE.md
 
 # Experiments: only each folder's config.yaml and NOTES.md are tracked. Results,
 # journals, logs and notebooks hold subject-level data (DUA) and never are.

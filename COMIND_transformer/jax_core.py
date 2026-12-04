@@ -31,8 +31,9 @@ Every edit to this module (and to ``optimizer_jax.py``) must keep these:
 - Static arguments are only ``n_steps`` (int), ``n_bins`` (int), ``use_jsd``
   (bool) and ``auto_bandwidth`` (bool). Always pass them by keyword.
   ``n_subtypes`` enters through array shapes. The forcing gate is a ``Gate``
-  pytree of arrays (kind code, tau, mask), so changing the gate kind or tau
-  never recompiles; ``gate=None`` vs a ``Gate`` gives two traces.
+  pytree of arrays (kind code, tau, mask, pulse offsets, pulse norm), so
+  changing the gate kind, tau or the offsets never recompiles; ``gate=None``
+  vs a ``Gate`` gives two traces, and (Z, B) pulse offsets vs (B,) one more.
 - No Python ``if`` on traced values inside jitted code. Use multiplication by
   the lambda, ``jnp.where``, or a static flag.
 - Integer arrays are int32, float arrays are float64, always.
@@ -157,24 +158,34 @@ class Gate(NamedTuple):
     Attributes
     ----------
     code : int32 scalar
-        0 none, 1 exp, 2 step.
+        0 none, 1 exp, 2 step, 3 pulse.
     tau : float64 scalar
-        tau (exp) or T (step), years.
+        tau (exp), T (step) or the pulse half-width w (pulse), years.
     mask : float64 (B,)
         1 = gated node, 0 = always on.
+    offsets : float64 (Z, B) or (B,)
+        Pulse centres in years: one row per subtype (``solve_trajectories``
+        hands each subtype its row) or one (B,) row for every subtype. Zeros
+        and unused for the other kinds.
+    norm : float64 scalar
+        Pulse normalization ``m(w)`` (``utils.pulse_norm``); 1 otherwise.
     """
 
     code: jnp.ndarray
     tau: jnp.ndarray
     mask: jnp.ndarray
+    offsets: jnp.ndarray
+    norm: jnp.ndarray
 
 
-GATE_CODES = {None: 0, "exp": 1, "step": 2}
+GATE_CODES = {None: 0, "exp": 1, "step": 2, "pulse": 3}
 
 
-def make_gate(kind, tau, mask) -> Gate:
-    """JAX ``Gate`` from a kind in ``GATE_CODES``, tau and a (B,) mask."""
-    return Gate(i32(GATE_CODES[kind]), f64(tau), f64(np.asarray(mask, dtype=float)))
+def make_gate(kind, tau, mask, offsets=None, norm=1.0) -> Gate:
+    """JAX ``Gate`` from a kind in ``GATE_CODES``, tau, a (B,) mask and (pulse) offsets / norm."""
+    mask = np.asarray(mask, dtype=float)
+    offsets = np.zeros_like(mask) if offsets is None else np.asarray(offsets, dtype=float)
+    return Gate(i32(GATE_CODES[kind]), f64(tau), f64(mask), f64(offsets), f64(norm))
 
 
 def to_jax_gate(gate) -> Optional[Gate]:
@@ -183,7 +194,8 @@ def to_jax_gate(gate) -> Optional[Gate]:
         return gate
     if getattr(gate, "kind", None) is None:
         return None
-    return make_gate(gate.kind, gate.tau, gate.mask)
+    return make_gate(gate.kind, gate.tau, gate.mask, getattr(gate, "offsets", None),
+                     getattr(gate, "norm", 1.0))
 
 
 def gate_value(t: jnp.ndarray, t_mid: jnp.ndarray, gate: Gate) -> jnp.ndarray:
@@ -192,13 +204,23 @@ def gate_value(t: jnp.ndarray, t_mid: jnp.ndarray, gate: Gate) -> jnp.ndarray:
 
     The step gate is read at the RK4 step midpoint ``t_mid`` so it is constant
     inside each step (with T on the grid it switches exactly between steps).
-    The exp gate is smooth and uses the stage time ``t``.
+    The exp gate is smooth and uses the stage time ``t``. The pulse gate is
+    ``phi((t - offset_b) / w) / m(w)`` with the triweight ``phi(r) = (1 - r^2)^3``
+    on ``|r| < 1``, read at the stage time; ``gate.offsets`` must be one
+    subtype's (B,) row here. phi is C^2, so its derivatives in t and in the
+    offsets are continuous up to second order and RK4 keeps its order.
     """
     tau = jnp.where(gate.tau > 0.0, gate.tau, 1.0)  # keeps the unused branches finite
+    u = jnp.maximum(1.0 - ((t - gate.offsets) / tau) ** 2, 0.0)
+    pulse = u * u * u / gate.norm
     g = jnp.where(
         gate.code == 1,
         jnp.exp(-t / tau),
-        jnp.where(gate.code == 2, (t_mid < gate.tau).astype(jnp.float64), 1.0),
+        jnp.where(
+            gate.code == 2,
+            (t_mid < gate.tau).astype(jnp.float64),
+            jnp.where(gate.code == 3, pulse, 1.0),
+        ),
     )
     return gate.mask * g + (1.0 - gate.mask)
 
@@ -291,7 +313,8 @@ def solve_trajectories(
     n_steps : int
         Number of RK4 steps (static).
     gate : Gate, optional
-        Forcing gate shared by every subtype. ``None`` = constant forcing.
+        Forcing gate shared by every subtype; (Z, B) pulse offsets give each
+        subtype its own row. ``None`` = constant forcing.
 
     Returns
     -------
@@ -299,6 +322,10 @@ def solve_trajectories(
         Trajectories of shape (Z, T, B) with ``T = n_steps + 1``.
     """
     K_eff = scalar_K * K + jnp.diag(kappa)
+    if gate is not None and gate.offsets.ndim == 2:  # static: per-subtype pulse offsets
+        return jax.vmap(
+            lambda f, o: solve_rk4(f, K_eff, h, n_steps, gate._replace(offsets=o))
+        )(F, gate.offsets)
     return jax.vmap(lambda f: solve_rk4(f, K_eff, h, n_steps, gate))(F)
 
 
@@ -557,6 +584,7 @@ class Hyp(NamedTuple):
     beta_var: jnp.ndarray
     lambda_jsd: jnp.ndarray
     lambda_c: jnp.ndarray
+    lambda_offset: jnp.ndarray
 
 
 _HYP_DEFAULTS = dict(
@@ -571,6 +599,7 @@ _HYP_DEFAULTS = dict(
     beta_var=1.0,
     lambda_jsd=0.0,
     lambda_c=0.0,
+    lambda_offset=0.0,
 )
 
 
@@ -859,6 +888,48 @@ def cluster_loss(
     traj = _solve_maybe_gated(F, kappa, scalar_K, K, h, n_steps, gate)
     sse = recon_sse(traj, s, beta_full, assign_full, data, h)
     return sse + hyp.lambda_f * jnp.sum(F)
+
+
+def cluster_loss_pulse(
+    F: jnp.ndarray,
+    offsets: jnp.ndarray,
+    s: jnp.ndarray,
+    kappa: jnp.ndarray,
+    scalar_K: jnp.ndarray,
+    beta_full: jnp.ndarray,
+    assign_full: jnp.ndarray,
+    data: PackedData,
+    K: jnp.ndarray,
+    hyp: Hyp,
+    h: jnp.ndarray,
+    n_steps: int,
+    gate: Gate,
+) -> jnp.ndarray:
+    """
+    ``cluster_loss`` for a pulse gate, with the pulse centres fitted jointly with F.
+
+    Parameters
+    ----------
+    F : jnp.ndarray
+        Per-subtype pulse magnitudes (mean forcing rates), shape (Z, B).
+    offsets : jnp.ndarray
+        Per-subtype pulse centres in years, shape (Z, B); replaces ``gate.offsets``.
+    gate : Gate
+        Pulse gate (code 3) giving the half-width, normalization and mask.
+    Other parameters as in ``cluster_loss``.
+
+    Returns
+    -------
+    jnp.ndarray
+        ``sum(r**2) + lambda_f * sum(F) + 0.5 * lambda_offset * sum(offsets**2)``.
+        The ridge settles the centres the data cannot: ``f_zb = 0``, a pulse
+        outside the data window, or one so wide it is nearly constant.
+    """
+    loss = cluster_loss(
+        F, s, kappa, scalar_K, beta_full, assign_full, data, K, hyp, h,
+        n_steps=n_steps, gate=gate._replace(offsets=offsets),
+    )
+    return loss + 0.5 * hyp.lambda_offset * jnp.sum(offsets ** 2)
 
 
 def _gaussian_kernel(x: jnp.ndarray) -> jnp.ndarray:
@@ -1208,6 +1279,10 @@ _cluster_vg = jax.jit(
     jax.value_and_grad(cluster_loss, argnums=0),
     static_argnames=("n_steps",),
 )
+_cluster_pulse_vg = jax.jit(
+    jax.value_and_grad(cluster_loss_pulse, argnums=(0, 1)),
+    static_argnames=("n_steps",),
+)
 _beta_vg = jax.jit(
     jax.value_and_grad(beta_loss, argnums=0),
     static_argnames=("n_bins", "use_jsd", "auto_bandwidth"),
@@ -1225,6 +1300,7 @@ JITTED_FUNCTIONS = {
     "_globals_zsym_vg": _globals_zsym_vg,
     "_shift_data_jit": _shift_data_jit,
     "_cluster_vg": _cluster_vg,
+    "_cluster_pulse_vg": _cluster_pulse_vg,
     "_beta_vg": _beta_vg,
     "_recon_sse_jit": _recon_sse_jit,
     "_sse_matrix_jit": _sse_matrix_jit,
@@ -1234,3 +1310,5 @@ JITTED_FUNCTIONS = {
 }
 
 TRANSFORM_ONLY_JITTED = ("_joint_grid_losses_jit", "_sse_rows_jit")
+# Compiled only by pulse-gate fits.
+PULSE_ONLY_JITTED = ("_cluster_pulse_vg",)

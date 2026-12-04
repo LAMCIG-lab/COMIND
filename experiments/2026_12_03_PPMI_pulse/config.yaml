@@ -1,0 +1,41 @@
+# PPMI pooled PD + prodromal, time-localized (pulse) forcing. Branch gated_f.
+# Model and arm as in ../2026_12_03_ADNI_pulse (P: free kappa on every node; sigma searched
+# log 0.01-0.95; centres fitted; gate_scope all).
+# Same data, zsym settings, seed, CV folds and fresh rescoring folds as
+# ../2026_12_01_PPMI_gate_params (z-score inputs; Hyposmia dropped from fitting and tuning,
+# scored as val_hyposmia_lse; lambda_jsd searched), so P pairs with its G0, G1, A and B.
+#   python scripts/run_experiment.py <this file> --arm P --n-subtypes 2 --smoke
+#   python scripts/submit_arms.py <this file> --n-subtypes 1 2 3 4 5 --workers 2 6 7 8 10
+#   python scripts/rescore_cvic.py <this folder> --arm P --n-subtypes 1 2 3 4 5
+#   python scripts/select_z.py <this folder>
+dataset: ppmi_pooled
+data_csv: $COMIND_DATA/ppmi/z_score
+connectome: $COMIND_DATA/iit_connectivity_matrix/connectome_experiment_10_19_2026/K_82_log_knn8_row.csv
+n_subtypes: 3
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0
+  s_upper: 3.0
+  scalar_K_center: 0.25
+  gate_kind: pulse
+  gate_scope: all
+  lambda_offset: 1.0
+n_init: 2
+objective: cv_lse
+cv_folds: 3
+cvic: true
+polish_f: true
+n_trials: 200
+n_startup_trials: 15
+worker_hours: 71.5
+arms:
+  # pulse, free per-region kappa on every node (as G0 / B)
+  P:
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_kappa: [1.0e-2, 1.0e4, true], lambda_scalar: [1.0e-2, 1.0e3, true], lambda_jsd: [1.0e-1, 1.0e3, true], gate_sigma: [1.0e-2, 0.95, true]}

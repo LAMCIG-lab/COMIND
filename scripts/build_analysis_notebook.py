@@ -29,6 +29,9 @@ ap.add_argument("--bump-k2", action="store_true",
                 help="if Tukey picks Z=2, open on Z=3, unless Z=3 has a higher CVIC than Z=2, then Z=4")
 ap.add_argument("--prodromal-only", action="store_true",
                 help="ENIGMAPD with a ppmi_prodromal site: write only the setup, selection and prodromal cells")
+ap.add_argument("--compare", nargs="*", default=[],
+                help="other experiment folders (same data, seed and folds) whose arms join the "
+                "'Against the other arms' table, e.g. 2026_12_01_ADNI_gate_params")
 ap.add_argument("--prodromal-csv", help="ENIGMAPD: a DPMoSt-format CSV to transform with the loaded model "
                 "(e.g. analysis_ppmi/data_ppmi_prodro.csv)")
 args = ap.parse_args()
@@ -38,6 +41,7 @@ N_SUB = args.n_subtypes
 PRODRO_CSV = args.prodromal_csv
 BUMP_K2 = args.bump_k2
 PRODRO_ONLY = args.prodromal_only
+COMPARE = [os.path.join(ROOT, "experiments", c) for c in args.compare]
 EXP = os.path.join(ROOT, "experiments", EXP_NAME)
 COMIND_DATA = os.environ.get("COMIND_DATA", "/home/dsemchin/data")
 OUT = args.out or (f"{EXP}/analyze_results.ipynb" if ARM == "W0" else f"{EXP}/analyze_results_{ARM}.ipynb")
@@ -60,6 +64,7 @@ N_TRIALS_TEXT = ("80 trials per Z, extended overnight to 200" if "s2to4" in EXP_
 N_CLIN = 0 if NO_CLIN else {"ADNI": 2, "PPMI": 3, "PPMI_POOLED": 3, "ENIGMAPD": 3}[DS]
 N_IMG = 14 if COMPOSITE else {"ADNI": 82, "PPMI": 82, "PPMI_POOLED": 82, "ENIGMAPD": 84}[DS]
 WEIGHTS = {
+    **{a: f"**Weights ({a}):** every biomarker counts equally in the loss." for a in ("A", "B", "G0", "G1")},
     "W0": "**Weights (W0):** every biomarker counts equally in the loss.",
     "W50": f"**Weights (W50):** the {N_CLIN} clinical scores together carry half of the loss, so each one weighs "
            f"{N_IMG / max(N_CLIN, 1):.1f}x an imaging region. CV LSE and val LSE below are weighted (the fitted loss); "
@@ -210,7 +215,7 @@ for z in zs:
     r = df_z.loc[b["trial"]]
     rows.append({"Z": z, "trials": len(df_z), "chosen trial": b["trial"], "CVIC": cvic[z],
                  "cv_lse": r["cv_lse"], "val_lse": r["val_lse"],
-                 **({"val_lse unweighted": r["val_lse_unweighted"]} if ARM != "W0" else {})})
+                 **({"val_lse unweighted": r["val_lse_unweighted"]} if ARM == "W50" else {})})
 z_table = pd.DataFrame(rows).set_index("Z")
 display(z_table.round(4))
 for t_ in selection["tests"]:
@@ -258,7 +263,7 @@ print(f"train n={int((subjects.split == 'train').sum())}, val n={int((subjects.s
 ''')
 
 N_CORE = len(cells)   # setup + selection + load: the head of a --prodromal-only notebook
-md("## Search progress\n\nThe search minimises CV LSE (the Optuna objective" + ("" if ARM == "W0" else ", weighted") + ").")
+md("## Search progress\n\nThe search minimises CV LSE (the Optuna objective" + (", weighted" if ARM == "W50" else "") + ").")
 
 code('''
 fig, axes = plt.subplots(1, 3, figsize=(15, 3.8))
@@ -269,10 +274,13 @@ axes[0].scatter([TRIAL], [row.cv_lse], color="C3", s=80, zorder=5, label=f"chose
 axes[0].set(xlabel="Optuna trial", ylabel="CV LSE", title=f"CV LSE by trial (Z={Z})")
 axes[0].legend(fontsize=8)
 
-sc = axes[1].scatter(order["lambda_f"], order["cv_lse"], c=np.log10(order["lambda_kappa"]), s=14, cmap="viridis")
+colour_by = "lambda_kappa" if "lambda_kappa" in order else ("gate_tau" if "gate_tau" in order else None)
+sc = axes[1].scatter(order["lambda_f"], order["cv_lse"], s=14, cmap="viridis",
+                     c=np.log10(order[colour_by]) if colour_by else None)
 axes[1].set_xscale("log")
 axes[1].set(xlabel="lambda_f", ylabel="CV LSE", title="CV LSE vs lambda_f")
-plt.colorbar(sc, ax=axes[1], label="log10 lambda_kappa")
+if colour_by:
+    plt.colorbar(sc, ax=axes[1], label=f"log10 {colour_by}")
 
 lse = np.asarray(est.lse_history, float).ravel()
 lse = lse[np.isfinite(lse)]
@@ -404,6 +412,218 @@ axes[0, 0].legend(fontsize=8)
 plt.tight_layout()
 plt.show()
 ''')
+
+ARM_EST = {**(CFG.get("estimator") or {}), **((((CFG.get("arms") or {}).get(ARM) or {}).get("estimator")) or {})}
+GATE_KIND = ARM_EST.get("gate_kind")
+GATED = bool(GATE_KIND)
+PULSE = GATE_KIND == "pulse"
+GATE_ALL = ARM_EST.get("gate_scope", "connected") == "all"
+if PULSE:
+    GATE_TEXT = ("the pulse `g_b(t) = phi((t - o_b) / w) / m(w)`, triweight `phi(r) = (1 - r^2)^3` on |r| < 1: "
+                 "half-width `w = T sigma / (1 - sigma)` (T = t_max; sigma searched), a fitted centre `o_b` per "
+                 "subtype and region, and `m(w)` making `f_b` the mean push over a T-window")
+else:
+    GATE_TEXT = "`g(t) = exp(-t / tau)`"
+GATE_TEXT += (" on every node, clinical scores included" if GATE_ALL
+              else " on connected (imaging) regions; clinical scores keep a constant push")
+if GATED:
+    md(f"## Gated forcing: {'pulse width and centres' if PULSE else 'tau'}, sparsity, curve shape and what drives growth\n\n"
+       f"Model: `dx/dt = (1 - x) (s K x + kappa x + f g(t))` with {GATE_TEXT}. Everything in this section "
+       "uses connected regions only.\n\n"
+       "- **Sparsity:** share of regions with f = 0, and how many regions carry 50% / 90% of f.\n"
+       "- **Accelerating share:** of each region's rise inside the subtype's data window (5th-95th percentile "
+       "of beta), the fraction gained while x'' > 0. A concave curve scores 0, a symmetric S-curve 0.5.\n"
+       "- **x at the steepest point:** 0.5 for a logistic; near 0 means the curve is steepest at the start.\n"
+       "- **Growth drivers:** each region's growth split into network `(1-x) s K x`, local `(1-x) kappa x` and "
+       "push `(1-x) f g(t)`, integrated over the data window (and from t = 0).")
+    code('''
+from COMIND_transformer.utils import gate_active, gate_for_subtype, gate_values
+from COMIND_transformer.experiment.diagnostics import _trajectories
+
+
+def gate_matrix(e, t, k):
+    """(B, T) gate of subtype k (pulse centres differ by subtype; exp / step gates are shared)."""
+    g = e._gate()
+    return (gate_values(t, gate_for_subtype(g, k)) if gate_active(g)
+            else np.ones((np.asarray(e.K).shape[0], len(t))))
+
+
+def gate_label(e):
+    if getattr(e, "gate_kind", None) == "pulse":
+        return f"pulse w = {e.gate_tau_effective_:.2f} y (sigma = {float(e.gate_sigma):.3f})"
+    if getattr(e, "gate_kind", None):
+        return f"{e.gate_kind}, tau = {e.gate_tau_effective_:.2f} y"
+    return "none"
+
+
+def gate_readouts(e):
+    """Per subtype: sparsity, curve shape and growth drivers over connected regions."""
+    conn = e._connected_mask(); idx = np.flatnonzero(conn)
+    Kc = np.asarray(e.K, float); s_ = float(e.final_scalar_K)
+    kap = np.ravel(np.asarray(e.final_kappa, float))
+    Fz = np.stack([np.ravel(f) for f in e.cluster_f]).astype(float)
+    tt = np.asarray(e.t_span, float); dtt = np.gradient(tt)
+    X = np.asarray(_trajectories(e), float)
+    b_, a_ = np.asarray(e.final_beta_, float), np.asarray(e.final_assignments, int)
+    out = []
+    for k in range(Fz.shape[0]):
+        G = gate_matrix(e, tt, k)
+        f = Fz[k, conn]; c = np.cumsum(np.sort(f)[::-1]) / max(f.sum(), 1e-300)
+        x = X[k].T; one = 1 - x
+        terms = [one * (s_ * Kc @ x), one * (kap[:, None] * x), one * (Fz[k][:, None] * G)]
+        bz = b_[a_ == k]
+        lo, hi = (np.percentile(bz, 5), np.percentile(bz, 95)) if bz.size > 1 else (tt[0], tt[-1])
+        win = (tt >= lo) & (tt <= hi)
+        xc = X[k][:, conn]; dx = np.diff(xc, axis=0); d2 = np.diff(xc, n=2, axis=0)
+        acc = np.vstack([d2[:1], d2]) > 0; w1 = win[1:]
+        rise = np.maximum(xc[-1] - xc[0], 1e-12); im = np.argmax(dx, axis=0)
+        sh = lambda m: np.array([(T_[idx][:, m] * dtt[m]).sum() for T_ in terms])
+        dw, df_ = sh(win), sh(tt <= hi)
+        out.append({"subtype": k + 1, "n": int((a_ == k).sum()), "window": f"{lo:.1f}-{hi:.1f}",
+                    "f = 0": (f <= 1e-8).mean(), "regions 50% f": int(np.searchsorted(c, 0.5) + 1),
+                    "regions 90% f": int(np.searchsorted(c, 0.9) + 1),
+                    "accelerating share": (dx[w1] * acc[w1]).sum() / max(dx[w1].sum(), 1e-300),
+                    "x at steepest": float(np.average(xc[im, np.arange(xc.shape[1])], weights=rise)),
+                    "network": dw[0] / dw.sum(), "local kappa": dw[1] / dw.sum(), "push f g": dw[2] / dw.sum(),
+                    "network (from t=0)": df_[0] / df_.sum()})
+    return pd.DataFrame(out).set_index("subtype")
+
+
+tau_eff = getattr(est, "gate_tau_effective_", None)
+conn = est._connected_mask()
+print(f"gate: {gate_label(est)}   network strength s = {float(est.final_scalar_K):.3f}   "
+      f"mean connected kappa = {np.ravel(est.final_kappa)[conn].mean():.3f}")
+GR = gate_readouts(est)
+display(GR.round(3))
+w_ = np.asarray(est.subtype_prior_, float)
+print("prior-weighted:", {c: round(float(np.average(GR[c], weights=w_)), 3)
+                         for c in ("f = 0", "accelerating share", "x at steepest", "network", "local kappa", "push f g")})
+''')
+    md("### Gated forcing f g(t) for every biomarker\n\n"
+       "Each subtype's push `f_b g_b(t)` over disease time, one line per imaging region. Each region has the same "
+       "colour in every subtype panel (colour = region order in the data). The ten largest f are labelled"
+       + (" at their pulse peak. The clinical scores' f and pulse centres are printed below the plot." if PULSE else
+          ". Vertical dashed line: tau. The clinical scores' f (not gated) is printed below the plot."))
+    code('''
+tt = np.asarray(est.t_span, float)
+Fz = np.stack([np.ravel(f) for f in est.cluster_f]).astype(float)
+conn = est._connected_mask()
+tau_eff = getattr(est, "gate_tau_effective_", None)
+conn_idx = np.flatnonzero(conn)
+region_colour = dict(zip(conn_idx, plt.cm.turbo(np.linspace(0.03, 0.97, len(conn_idx)))))   # same in every panel
+fig, axes = plt.subplots(1, Z, figsize=(6.5 * Z, 4.6), sharey=True, squeeze=False)
+for k, ax in enumerate(axes[0]):
+    push = Fz[k][:, None] * gate_matrix(est, tt, k)          # (B, T)
+    for b in conn_idx[np.argsort(Fz[k][conn])]:              # small f first, so large f draw on top
+        ax.plot(tt, push[b], color=region_colour[b], lw=0.9, alpha=0.85)
+    for b in np.argsort(Fz[k])[::-1][:10]:
+        if conn[b] and Fz[k][b] > 0:
+            i_ = int(np.argmax(push[b])) if est.gate_kind == "pulse" else 0
+            ax.annotate(names[b], (tt[i_], push[b, i_]), fontsize=6, xytext=(4, 0), textcoords="offset points",
+                        va="center")
+    if tau_eff and est.gate_kind != "pulse":
+        ax.axvline(tau_eff, color="C3", ls="--", lw=1.5, label=f"tau = {tau_eff:.2f} y")
+    ax.set_xlim(0, est.t_max)
+    ax.set(xlabel="disease time (years)", title=f"subtype {k + 1}: f g(t)  ({int((Fz[k][conn] > 1e-8).sum())} "
+           f"of {int(conn.sum())} regions pushed)")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=8, loc="upper right")
+axes[0][0].set_ylabel("push f_b g_b(t)")
+plt.tight_layout()
+plt.show()
+clin_f = pd.DataFrame(Fz[:, ~conn].T, index=[names[b] for b in np.flatnonzero(~conn)],
+                      columns=[f"subtype {k + 1}" for k in range(Z)])
+if est.gate_kind == "pulse" and np.all(est._gate().mask[~conn] > 0):
+    O_ = np.asarray(est.pulse_offsets_, float)
+    for k in range(Z):
+        clin_f[f"centre {k + 1} (y)"] = O_[k, ~conn]
+    print("clinical scores: pulse magnitude f and centre per subtype (pulsed like the regions)")
+else:
+    print("clinical scores: constant push f (not gated)")
+display(clin_f.round(4))
+''')
+    code('''
+# Gate over time, with each subtype's data window; mean growth rate by source over connected regions.
+tt = np.asarray(est.t_span, float)
+X = np.asarray(_trajectories(est), float)
+Kc = np.asarray(est.K, float); kap = np.ravel(np.asarray(est.final_kappa, float))
+Fz = np.stack([np.ravel(f) for f in est.cluster_f]).astype(float)
+idx = np.flatnonzero(est._connected_mask())
+fig, axes = plt.subplots(1, Z + 1, figsize=(4.2 * (Z + 1), 3.6))
+if est.gate_kind == "pulse":
+    # Where the pulses sit: each pushed region's centre, marker area ~ f.
+    O_ = np.asarray(est.pulse_offsets_, float)
+    for k in range(Z):
+        on = idx[Fz[k, idx] > 1e-8]
+        axes[0].scatter(O_[k, on], np.full(on.size, k + 1) + rng.uniform(-0.2, 0.2, on.size),
+                        s=8 + 400 * Fz[k, on] / max(Fz[:, idx].max(), 1e-300), color=colors[k], alpha=0.6)
+    axes[0].set(xlabel="pulse centre (years)", ylabel="subtype", yticks=range(1, Z + 1),
+                title=f"pulse centres (w = {tau_eff:.2f} y)")
+else:
+    axes[0].plot(tt, gate_matrix(est, tt, 0)[idx[0]], color="k")
+    axes[0].set(xlabel="disease time (years)", ylabel="g(t)", title=f"gate exp(-t / {tau_eff:.2f})")
+for k in range(Z):
+    bz = subjects.loc[(subjects.split == "train") & (subjects.subtype == k), "beta"]
+    if len(bz) > 1:
+        axes[0].axvspan(np.percentile(bz, 5), np.percentile(bz, 95), color=colors[k], alpha=0.15, label=f"subtype {k + 1} data")
+axes[0].legend(fontsize=7)
+for k in range(Z):
+    x = X[k].T; one = 1 - x
+    parts = {"network": one * (float(est.final_scalar_K) * Kc @ x), "local kappa": one * (kap[:, None] * x),
+             "push f g": one * (Fz[k][:, None] * gate_matrix(est, tt, k))}
+    ax = axes[k + 1]
+    ax.stackplot(tt, *[p[idx].mean(axis=0) for p in parts.values()], labels=list(parts),
+                 colors=["#4C72B0", "#55A868", "#C44E52"], alpha=0.8)
+    bz = subjects.loc[(subjects.split == "train") & (subjects.subtype == k), "beta"]
+    if len(bz) > 1:
+        for q in (5, 95):
+            ax.axvline(np.percentile(bz, q), color="k", ls=":", lw=1)
+    ax.set(xlabel="disease time (years)", ylabel="mean dx/dt (connected)", title=f"subtype {k + 1}: growth by source")
+    ax.legend(fontsize=7)
+for ax in axes:
+    ax.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.show()
+''')
+    md("### Against the other arms (each at its own chosen Z)\n\n"
+       "Fresh-fold CVIC for each arm's chosen Z (from its `z_selection.json`), paired by subject against this arm "
+       "(same fresh folds): difference = other arm - this arm, so positive means this arm is better. SE from the "
+       "subject-level differences. Shape and drivers are prior-weighted over subtypes."
+       + (f" Also arms of {', '.join(os.path.basename(c) for c in COMPARE)} (same data, seed and folds)." if COMPARE else ""))
+    code('''
+from COMIND_transformer.experiment.rescore import collect
+from COMIND_transformer.subtyping_em_transformer import SubtypingEM
+
+COMPARE_DIRS = __COMPARE__   # other experiments with the same data, seed and folds
+arm_rows = []
+ll_here = ids_here = None
+sel_here = os.path.join(EXP_DIR, ARM, SELECTION)
+if os.path.exists(sel_here):
+    ll_here, _, ids_here, _ = collect(STUDY)
+for exp_dir in [EXP_DIR] + COMPARE_DIRS:
+    for other in sorted(d for d in os.listdir(exp_dir) if os.path.exists(os.path.join(exp_dir, d, "z_selection.json"))):
+        with open(os.path.join(exp_dir, other, "z_selection.json")) as f_:
+            sel_o = json.load(f_)
+        z_o = int(sel_o["selected_n_subtypes"])
+        st_o = os.path.join(exp_dir, other, f"k{z_o}")
+        ll_o, _, ids_o, _ = collect(st_o)
+        e_o = SubtypingEM.load(os.path.join(st_o, "trials", "%04d.npz" % int(sel_o["best_trials"][str(z_o)]["trial"])))
+        gr = gate_readouts(e_o); w_o = np.asarray(e_o.subtype_prior_, float)
+        name = other if exp_dir == EXP_DIR else f"{other} ({os.path.basename(exp_dir)})"
+        r_ = {"arm": name, "Z": z_o, "CVIC (fresh)": -2 * ll_o.sum()}
+        if ll_here is not None:
+            assert list(ids_o) == list(ids_here), f"{name}: rescore folds hold other subjects"
+            d_ = -2 * (ll_o - ll_here)
+            r_["diff vs this arm"] = d_.sum(); r_["SE"] = np.sqrt(len(d_)) * d_.std(ddof=1)
+        r_.update({c: float(np.average(gr[c], weights=w_o)) for c in
+                   ("f = 0", "regions 50% f", "accelerating share", "x at steepest", "network", "local kappa", "push f g")})
+        r_["gate"] = gate_label(e_o)
+        arm_rows.append(r_)
+if arm_rows:
+    display(pd.DataFrame(arm_rows).set_index("arm").round(3))
+else:
+    print("no z_selection.json in any arm yet")
+'''.replace("__COMPARE__", repr(COMPARE)))
 
 md("## Observed data on disease time (spaghetti, ODE space)\n\n"
    "Each line is one patient (a dot when it has one visit), placed at its fitted / inferred beta and coloured by "
@@ -863,12 +1083,10 @@ for split in ("train", "val"):
 elif DS == "PPMI_POOLED":
     md("## NSD stage vs disease time (Kendall tau)\n\n"
        "Disease time = beta + follow-up. **Train:** the final visit and the NSD stage there. **Test** (\"val\") and "
-       "**hyposmia** (held out, placed with the final model): the first visit. Stage coding: `Not NSD` = 0, "
-       "1a / 1b = 1, 2a / 2b = 2, 3, 4+ (4 and above); missing stage is dropped. Kendall tau-b on the ordinal stage.\n\n"
-       "Two versions: **all staged** (Not NSD counted as 0) and **NSD-positive only** (stage >= 1). `Not NSD` mixes "
-       "prodromal subjects without synuclein pathology and PD subjects who are SAA-negative, so the positive-only "
-       "tau is the cleaner test of ordering. Rows by cohort show whether the trend holds within PD and within "
-       "prodromal, not only between them.")
+       "**hyposmia** (held out, placed with the final model): the first visit. NSD-positive subjects only: `Not NSD` "
+       "(prodromal subjects without synuclein pathology and SAA-negative PD) and missing stages are dropped. Stage "
+       "coding: 1a / 1b = 1, 2a / 2b = 2, 3, 4+ (4 and above). Kendall tau-b on the ordinal stage. Rows by cohort "
+       "show whether the trend holds within PD and within prodromal, not only between them.")
     code('''
 from COMIND_transformer.experiment.diagnostics import held_out_scores
 from COMIND_transformer.experiment.ppmi_pooled import nsd_stage
@@ -905,6 +1123,7 @@ def staging_visits(trial):
             + place_rows(hy, h["beta"], h["subtype"], "hyposmia"))
     v = pd.DataFrame(rows)
     v["NSD"] = [nsd_code(x) for x in v["NSD_STAGE"]]
+    v.loc[v["NSD"] == 0, "NSD"] = np.nan    # Not NSD excluded from every NSD-vs-disease-time check
     v["HY_ord"] = pd.to_numeric(v["HY"], errors="coerce").clip(upper=4)
     return v.sort_values("time")
 
@@ -927,7 +1146,7 @@ VS = staging_visits(t)
 SR = stage_rows(VS)
 rows = []
 for split in ("train", "val", "hyposmia"):
-    for version, keep in (("all staged", lambda d: d), ("NSD-positive", lambda d: d[d.NSD >= 1])):
+    for version, keep in (("NSD-positive", lambda d: d),):
         for cohort in ("all", "PD", "Prodromal"):
             for k in [None] + list(range(Z)):
                 d = SR[SR.split == split]
@@ -939,6 +1158,36 @@ for split in ("train", "val", "hyposmia"):
                                  "subtype": "all" if k is None else k + 1, "n": n, "kendall tau": tk, "p": pk})
 nsd_tau = pd.DataFrame(rows)
 display(nsd_tau[nsd_tau.subtype == "all"].drop(columns="subtype").round(4))
+''')
+    md("NSD-positive stages with 2a and 2b kept apart (2a < 2b < 3 < 4 < 5, 6 merged into 5). Train: the last "
+       "and the first visit that has a stage; test and hyposmia: the first staged visit. Kendall tau-b against "
+       "disease time, with a subject-bootstrap 95% CI.")
+    code('''
+NSD_SPLIT = {"2a": 2.0, "2b": 2.5, "3": 3.0, "4": 4.0, "5": 5.0, "6": 5.0}
+VS["NSD_split"] = [NSD_SPLIT.get(str(x).strip().lower(), np.nan) for x in VS["NSD_STAGE"]]
+staged = VS.dropna(subset=["NSD_split"]).sort_values("dt")
+boot_rng = np.random.default_rng(0)
+
+
+def tau_ci(d, n_boot=1000):
+    r = kendalltau(d.NSD_split, d.time)
+    vals = []
+    for _ in range(n_boot):
+        b = d.iloc[boot_rng.integers(0, len(d), len(d))]
+        if b.NSD_split.nunique() > 1:
+            vals.append(kendalltau(b.NSD_split, b.time).correlation)
+    return r.correlation, r.pvalue, np.percentile(vals, 2.5), np.percentile(vals, 97.5)
+
+
+rows = []
+for split, which in (("train", "last"), ("train", "first"), ("val", "first"), ("hyposmia", "first")):
+    d = staged[staged.split == split].groupby("id")
+    d = d.tail(1) if which == "last" else d.head(1)
+    if len(d) > 2 and d.NSD_split.nunique() > 1:
+        tk, pk, lo, hi = tau_ci(d)
+        rows.append({"split": split, "visit": f"{which} staged", "n": len(d), "kendall tau": tk, "p": pk,
+                     "95% CI": f"[{lo:.3f}, {hi:.3f}]"})
+display(pd.DataFrame(rows).round(4))
 ''')
     code('''
 fig, axes = plt.subplots(1, 3, figsize=(18, 4.6), sharey=True)
@@ -954,8 +1203,7 @@ for ax, split in zip(axes, ("train", "val", "hyposmia")):
             xs = np.array([order_.index(c) for c in dc.cat]) + rng.uniform(-0.18, 0.18, len(dc))
             ax.scatter(xs, dc.time, s=10, alpha=0.6, color=color, label=f"{cohort} (n={len(dc)})", zorder=3)
     ta, pa, na = tau(d)
-    tp, pp_, np_ = tau(d[d.NSD >= 1])
-    ax.set(title=f"{split}: tau={ta:.3f} (p={pa:.2g}, n={na})\\nNSD-positive tau={tp:.3f} (p={pp_:.2g}, n={np_})",
+    ax.set(title=f"{split}: NSD-positive tau={ta:.3f} (p={pa:.2g}, n={na})",
            xlabel=f"NSD stage ({'final' if split == 'train' else 'first'} visit)", ylabel="disease time (years)")
     ax.grid(True, alpha=0.3)
     ax.legend(fontsize=7)
@@ -970,7 +1218,7 @@ display(nsd_tau[(nsd_tau.subtype != "all") & (nsd_tau.cohort == "all")].round(4)
        "time always rises with follow-up, so this is the share where stage and disease time move together).")
     code('''
 tv = VS[(VS.split == "train")].dropna(subset=["NSD"])
-for version, d in (("all staged", tv), ("NSD-positive", tv[tv.NSD >= 1])):
+for version, d in (("NSD-positive", tv),):
     tk, pk, n = tau(d)
     print(f"train, every visit, {version:12s}: tau={tk:.3f} (p={pk:.3g}, n visits={n}, "
           f"n subjects={d.id.nunique()})")
@@ -993,16 +1241,14 @@ for z in zs:
     sz = stage_rows(staging_visits(tz))
     for split in ("train", "val", "hyposmia"):
         d = sz[sz.split == split]
-        ta, pa, na = tau(d)
-        tp, pp_, np_ = tau(d[d.NSD >= 1])
-        tpd, _, _ = tau(d[(d.NSD >= 1) & (d.cohort == "PD")])
-        across.append({"Z": z, "split": split, "tau all": ta, "p all": pa, "n all": na,
-                       "tau NSD+": tp, "p NSD+": pp_, "n NSD+": np_, "tau NSD+ PD only": tpd})
+        tp, pp_, np_ = tau(d)
+        tpd, _, _ = tau(d[d.cohort == "PD"])
+        across.append({"Z": z, "split": split, "tau NSD+": tp, "p NSD+": pp_, "n NSD+": np_, "tau NSD+ PD only": tpd})
 across = pd.DataFrame(across)
 display(across.round(4))
 
 fig, axes = plt.subplots(1, 2, figsize=(12, 3.8), sharey=True)
-for ax, col in zip(axes, ("tau all", "tau NSD+")):
+for ax, col in zip(axes, ("tau NSD+", "tau NSD+ PD only")):
     for split, m in (("train", "o-"), ("val", "s-"), ("hyposmia", "^-")):
         a = across[across.split == split]
         ax.plot(a.Z, a[col], m, label=split)
@@ -1041,7 +1287,7 @@ axes[0].set_ylabel("density")
 plt.tight_layout()
 plt.show()
 ''')
-    md("## Subtype associations\n\nSubgroup (genetic / RBD / sporadic), cohort, baseline NSD and TD / PIGD class "
+    md("## Subtype associations\n\nSubgroup (genetic / RBD / sporadic; only subgroups with n > 5 in the split), cohort, baseline NSD and TD / PIGD class "
        "(Stebbins ratio of TD_mean to PIGD_mean at the first visit) against subtype, for train and test. External "
        "checks only: none of these were used to fit or select.")
     code('''
@@ -1093,6 +1339,8 @@ for split in ("train", "val"):
     fig, axes = plt.subplots(1, len(cols_), figsize=(5.5 * len(cols_), 4.2))
     for ax, col in zip(axes, cols_):
         d = p.dropna(subset=[col])
+        if col == "subgroup":    # only subgroups with more than 5 subjects in this split
+            d = d[d[col].map(d[col].value_counts()) > 5]
         ct = pd.crosstab(d[col], d.subtype_name).reindex(columns=sub_names, fill_value=0)
         if col == "baseline NSD":
             ct = ct.reindex([c for c in NSD_ORDER if c in ct.index])
@@ -1667,8 +1915,7 @@ md("## Brain maps: forcing terms and biomarker progression\n\n"
    "`scripts/export_brain_data.py` writes this trial's model curves (model output only, no subject data) to "
    "`<experiment>/brain_maps/<arm>_Z<Z>_trial<T>/`; `scripts/plot_forcing_brains.py` draws each subtype's cortical "
    "forcing f on the fsaverage inflated surface (Desikan-Killiany, one card per subtype, 2 x 2 for Z = 4, one shared "
-   "colour scale, subcortical strip on the right). The still is also saved to `<experiment>/figures/`. The x(t) "
-   "progression movie is not made here (a few minutes); the last cell prints the command for it.")
+   "colour scale, subcortical strip on the right). The still is also saved to `<experiment>/figures/`.")
 code('''
 import subprocess
 import sys
@@ -1694,9 +1941,6 @@ tag = f"{os.path.basename(EXP_DIR).split('_')[3]}_{ARM}_Z{Z}_trial{TRIAL}"
 still = os.path.join(FIG_DIR, f"{tag}_forcing_brains.png")
 run(os.path.join(SCRIPTS, "plot_forcing_brains.py"), "still", BRAIN_DIR, "--out", still, "--dpi", "150")
 display(Image(filename=still))
-movie = os.path.join(FIG_DIR, f"{tag}_progression.mp4")
-print("progression movie (t = 0 -> t_max; run on a compute node, a few minutes):")
-print(f"python {os.path.join(SCRIPTS, 'plot_forcing_brains.py')} movie {BRAIN_DIR} --out {movie} --t-start 0")
 ''')
 
 

@@ -1,0 +1,59 @@
+# ADNI, gated forcing Phase 2: which parameters to fit (plan: COMIND_gated_forcing_plan.md).
+# Branch gated_f. Same data, zsym settings, seed and CV folds as 2026_11_04_ADNI_zsym_cvic (W0).
+# 2 x 2 design: gate (none / exp) x kappa on connected nodes (zero / free). tau is an
+# Optuna dimension (log, 0.5-10 years), not fit inside EM. Every arm has its own full
+# search_space (no top-level one, so lambda_kappa cannot leak into the kappa = 0 arms).
+# kappa "zero" = kappa_mode off on connected nodes only (kappa_scope: connected);
+# disconnected nodes (clinical scores) keep their own free kappa and constant f.
+# G0 keeps init_scalar_k_cap 0.02 (the current model); G1, A, B start scalar_K at 0.25.
+#   python scripts/run_experiment.py <this file> --arm A --n-subtypes 2 --smoke
+#   python scripts/submit_arms.py <this file> --n-subtypes 1 2 3 4 5 --workers 3 8 10 11 13
+#   python scripts/rescore_cvic.py <this folder> --arm A --n-subtypes 1 2 3 4 5
+#   python scripts/select_z.py <this folder>
+dataset: adni
+data_csv: $COMIND_DATA/adni/yuto_obs_v2/ADNI_longitudinal_yuto_obs_harmonized.csv
+connectome: $COMIND_DATA/iit_connectivity_matrix/connectome_experiment_10_19_2026/K_82_log_knn8_row.csv
+n_subtypes: 3
+data:
+  include_cn_amyloid_pos: true
+  cn_apos_in_main_split: true
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0
+  s_upper: 3.0
+  lambda_jsd: 0.0
+  scalar_K_center: 0.25
+  n_seeds: 3
+  seed_dose: 0.05
+n_init: 2
+objective: cv_lse
+cv_folds: 3
+cvic: true
+polish_f: true
+n_trials: 200
+n_startup_trials: 15
+worker_hours: 71.5
+arms:
+  # current model, re-run on this commit
+  G0:
+    estimator: {init_scalar_k_cap: 0.02}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_kappa: [1.0e-2, 1.0e4, true], lambda_scalar: [1.0e-2, 1.0e3, true]}
+  # no gate, kappa = 0 on connected nodes
+  G1:
+    estimator: {kappa_mode: "off", kappa_scope: connected}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_scalar: [1.0e-2, 1.0e3, true]}
+  # exp gate, kappa = 0 on connected nodes: connectome spread alone from a sparse seed
+  A:
+    estimator: {gate_kind: exp, kappa_mode: "off", kappa_scope: connected}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_scalar: [1.0e-2, 1.0e3, true], gate_tau: [0.5, 10.0, true]}
+  # exp gate, free per-region kappa: spread plus local vulnerability
+  B:
+    estimator: {gate_kind: exp}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_kappa: [1.0e-2, 1.0e4, true], lambda_scalar: [1.0e-2, 1.0e3, true], gate_tau: [0.5, 10.0, true]}

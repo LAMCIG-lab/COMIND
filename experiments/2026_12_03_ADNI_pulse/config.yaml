@@ -1,0 +1,49 @@
+# ADNI, time-localized (pulse) forcing. Branch gated_f.
+# f_zb(t) = f_zb phi((t - o_zb) / w) / m(w), triweight phi(r) = (1 - r^2)^3 on |r| < 1,
+# w = T sigma / (1 - sigma), T = t_max = 40, m(w) makes f_zb the mean forcing rate over a
+# T-window. sigma -> 1 is constant forcing (so P nests G0), sigma -> 0 a
+# seeding delta at o_zb. The centres o_zb are fitted with f (ridge lambda_offset = 1, bounds
+# +-t_max); sigma is an Optuna dimension (log, 0.01-0.95: w = 0.4 y .. 760 y). gate_scope all:
+# clinical scores are pulsed too. Pulse fits start from the ungated init, centres at 0.
+# Same data, zsym settings, seed, CV folds and fresh rescoring folds as
+# ../2026_12_01_ADNI_gate_params, so P pairs with its G0, G1, A and B. One arm: kappa is free on
+# every node, imaging and clinical (no kappa = 0 arm).
+#   python scripts/run_experiment.py <this file> --arm P --n-subtypes 2 --smoke
+#   python scripts/submit_arms.py <this file> --n-subtypes 1 2 3 4 5 --workers 3 8 10 11 13
+#   python scripts/rescore_cvic.py <this folder> --arm P --n-subtypes 1 2 3 4 5
+#   python scripts/select_z.py <this folder>
+dataset: adni
+data_csv: $COMIND_DATA/adni/yuto_obs_v2/ADNI_longitudinal_yuto_obs_harmonized.csv
+connectome: $COMIND_DATA/iit_connectivity_matrix/connectome_experiment_10_19_2026/K_82_log_knn8_row.csv
+n_subtypes: 3
+data:
+  include_cn_amyloid_pos: true
+  cn_apos_in_main_split: true
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0
+  s_upper: 3.0
+  lambda_jsd: 0.0
+  scalar_K_center: 0.25
+  gate_kind: pulse
+  gate_scope: all
+  lambda_offset: 1.0
+n_init: 2
+objective: cv_lse
+cv_folds: 3
+cvic: true
+polish_f: true
+n_trials: 200
+n_startup_trials: 15
+worker_hours: 71.5
+arms:
+  # pulse, free per-region kappa on every node (as G0 / B)
+  P:
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_kappa: [1.0e-2, 1.0e4, true], lambda_scalar: [1.0e-2, 1.0e3, true], gate_sigma: [1.0e-2, 0.95, true]}

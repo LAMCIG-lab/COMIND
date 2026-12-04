@@ -12,7 +12,10 @@ SOLVE_SYSTEM_CALLS = 0
 # Forcing gate g(t): dx/dt = (1 - x) (K_eff x + f * g(t))
 # ---------------------------------------------------------------------------
 
-GATE_KINDS = (None, "exp", "step")
+GATE_KINDS = (None, "exp", "step", "pulse")
+GATE_SCOPES = ("connected", "all")
+# The pulse half-width w must cover at least this many solver steps.
+PULSE_MIN_STEPS = 5
 
 
 class GateSpec(NamedTuple):
@@ -20,30 +23,94 @@ class GateSpec(NamedTuple):
 
     Attributes
     ----------
-    kind : {"exp", "step"}
+    kind : {"exp", "step", "pulse"}
         ``"exp"``: g(t) = exp(-t / tau). ``"step"``: g(t) = 1 for t < tau, else 0.
+        ``"pulse"``: time-localized forcing, ``g_b(t) = phi((t - offset_b) / w) / m(w)``
+        with the triweight ``phi(r) = (1 - r^2)^3`` on ``|r| < 1`` (C^2) and the
+        normalization ``m(w)`` (``pulse_norm``) that makes ``f_b`` the mean forcing
+        rate over a window of length T for every width.
     tau : float
-        tau (exp) or T (step), in years. A step T should sit on the solver grid
-        (``snap_gate_tau``) so no RK4 step straddles the switch.
+        tau (exp), T (step) or the pulse half-width w (pulse), in years. A step T
+        should sit on the solver grid (``snap_gate_tau``) so no RK4 step straddles
+        the switch.
     mask : np.ndarray
         (B,) float, 1 = gated node, 0 = always on. Per node:
         ``g_b(t) = mask_b g(t) + (1 - mask_b)``.
+    offsets : np.ndarray, optional
+        Pulse only: pulse centres in years, (Z, B) with one row per subtype, or
+        (B,) for one trajectory. None = every centre at 0. Single-trajectory
+        solves take one subtype's row (``gate_for_subtype``).
+    norm : float
+        Pulse only: ``m(w)``; 1 for the other kinds.
     """
 
     kind: str
     tau: float
     mask: np.ndarray
+    offsets: Optional[np.ndarray] = None
+    norm: float = 1.0
 
 
-def make_gate_spec(kind, tau, mask) -> Optional[GateSpec]:
-    """``GateSpec`` for ``kind`` in ("exp", "step"); ``None`` for ``kind=None`` (no gate)."""
+def make_gate_spec(kind, tau, mask, offsets=None, norm=1.0) -> Optional[GateSpec]:
+    """``GateSpec`` for ``kind`` in ("exp", "step", "pulse"); ``None`` for ``kind=None`` (no gate)."""
     if kind not in GATE_KINDS:
         raise ValueError(f"gate kind must be one of {GATE_KINDS}, got {kind!r}")
     if kind is None:
         return None
     if not float(tau) > 0:
         raise ValueError(f"gate tau must be > 0, got {tau!r}")
-    return GateSpec(kind, float(tau), np.asarray(mask, dtype=float).ravel().copy())
+    if not float(norm) > 0:
+        raise ValueError(f"gate norm must be > 0, got {norm!r}")
+    mask = np.asarray(mask, dtype=float).ravel().copy()
+    if offsets is not None:
+        if kind != "pulse":
+            raise ValueError("gate offsets are only used by the pulse gate")
+        offsets = np.array(offsets, dtype=float)
+        if offsets.ndim not in (1, 2) or offsets.shape[-1] != mask.size:
+            raise ValueError(f"pulse offsets must be (B,) or (Z, B) with B = {mask.size}, "
+                             f"got {offsets.shape}")
+    return GateSpec(kind, float(tau), mask, offsets, float(norm))
+
+
+def gate_for_subtype(gate, z: int):
+    """The gate subtype ``z``'s own solve uses: its row of pulse offsets; other gates unchanged."""
+    offsets = getattr(gate, "offsets", None)
+    if offsets is None or np.ndim(offsets) == 1:
+        return gate
+    return gate._replace(offsets=np.asarray(offsets, dtype=float)[int(z)])
+
+
+def pulse_width(sigma: float, T: float) -> float:
+    """Pulse half-width ``w = T sigma / (1 - sigma)`` for the shape ``sigma`` in (0, 1).
+
+    ``sigma -> 0`` gives a Dirac delta (a seeding jump), ``sigma -> 1`` constant forcing.
+    """
+    sigma = float(sigma)
+    if not 0.0 < sigma < 1.0:
+        raise ValueError(f"pulse sigma must lie in (0, 1), got {sigma!r}")
+    return float(T) * sigma / (1.0 - sigma)
+
+
+def triweight(r):
+    """``phi(r) = (1 - r^2)^3`` on ``|r| < 1``, 0 outside. C^2: phi'' is 0 at ``|r| = 1``."""
+    u = np.maximum(1.0 - np.square(np.asarray(r, dtype=float)), 0.0)
+    return u * u * u
+
+
+def pulse_norm(w: float, T: float) -> float:
+    """
+    ``m(w)``: mean of ``phi(t / w)`` over a window of length T centred on the pulse.
+
+    Dividing by it makes ``f_b`` the mean forcing rate over a T-window for every
+    width: ``m = 32 w / (35 T)`` for ``w <= T / 2`` (the whole pulse fits in the
+    window, so the pulse integral is ``f_b T``) and ``m -> 1`` as ``w -> inf``
+    (constant forcing ``f_b``). ``m`` is C^2 in ``log w`` across ``w = T / 2``.
+    """
+    w, T = float(w), float(T)
+    if w <= 0.5 * T:
+        return 32.0 * w / (35.0 * T)
+    rho = 0.5 * T / w
+    return 1.0 - rho ** 2 + 0.6 * rho ** 4 - rho ** 6 / 7.0
 
 
 def gate_active(gate) -> bool:
@@ -64,6 +131,9 @@ def gate_integral(kind, tau: float) -> float:
     """``int_0^inf g(t) dt``: tau for "exp", T for "step", inf for no gate."""
     if kind is None:
         return float("inf")
+    if kind == "pulse":
+        raise ValueError("gate_integral is not defined for the pulse gate (pulse fits use "
+                         "the ungated start, not the sparse seed init)")
     return float(tau)
 
 
@@ -72,17 +142,25 @@ def gate_values(t, gate) -> np.ndarray:
     Per-node gate ``g_b(t)``.
 
     Returns (B,) for a scalar ``t`` and (B, T) for a 1-D ``t``. The step gate is
-    ``1`` for ``t < tau`` (0 at ``t = tau``). ``gate=None`` raises; callers
-    check ``gate_active`` first.
+    ``1`` for ``t < tau`` (0 at ``t = tau``). A pulse gate needs (B,) offsets
+    (``gate_for_subtype``). ``gate=None`` raises; callers check ``gate_active`` first.
     """
     t = np.asarray(t, dtype=float)
+    m = np.asarray(gate.mask, dtype=float)
+    if gate.kind == "pulse":
+        off = np.zeros_like(m) if gate.offsets is None else np.asarray(gate.offsets, dtype=float)
+        if off.shape != m.shape:
+            raise ValueError(f"pulse gate_values needs (B,) offsets, got {off.shape}; "
+                             "pick one subtype with gate_for_subtype")
+        g = triweight((t[..., None] - off) / gate.tau) / gate.norm  # (B,) or (T, B)
+        g = g if t.ndim == 0 else g.T
+        return m * g + (1.0 - m) if t.ndim == 0 else m[:, None] * g + (1.0 - m)[:, None]
     if gate.kind == "exp":
         g = np.exp(-t / gate.tau)
     elif gate.kind == "step":
         g = (t < gate.tau).astype(float)
     else:
         raise ValueError(f"unknown gate kind {gate.kind!r}")
-    m = np.asarray(gate.mask, dtype=float)
     if t.ndim == 0:
         return m * g + (1.0 - m)
     return m[:, None] * g[None, :] + (1.0 - m)[:, None]
@@ -95,9 +173,13 @@ def ode_rhs_on_grid(x: np.ndarray, f: np.ndarray, K_eff: np.ndarray, t_span, gat
     return (1.0 - x) * (K_eff @ x + forcing)
 
 
-def _ivp_on_grid(ode_system, jacobian_ode, x0, t0, t1, t_eval, ode_method, jac_sparsity_arg):
-    """``solve_ivp`` on ``[t0, t1]`` returning (B, len(t_eval)), interpolating if it stops early."""
-    ivp_kwargs = dict(t_eval=t_eval, method=ode_method, jac=jacobian_ode)
+def _ivp_on_grid(ode_system, jacobian_ode, x0, t0, t1, t_eval, ode_method, jac_sparsity_arg,
+                 max_step=np.inf):
+    """``solve_ivp`` on ``[t0, t1]`` returning (B, len(t_eval)), interpolating if it stops early.
+
+    ``max_step`` caps the internal step (a narrow pulse must not be stepped over).
+    """
+    ivp_kwargs = dict(t_eval=t_eval, method=ode_method, jac=jacobian_ode, max_step=max_step)
     if jac_sparsity_arg is not None:
         ivp_kwargs["jac_sparsity"] = jac_sparsity_arg
     sol = solve_ivp(ode_system, [t0, t1], x0, **ivp_kwargs)
@@ -141,8 +223,9 @@ def _solve_system_gated(x0, f, K_eff, t_span, ode_method, jac_sparsity_arg, gate
 
     if gate.kind != "step":
         ode_system, jacobian_ode = make(lambda t: gate_values(t, gate))
+        max_step = gate.tau / 5.0 if gate.kind == "pulse" else np.inf
         return _ivp_on_grid(ode_system, jacobian_ode, x0, t0, t_end, t_span,
-                            ode_method, jac_sparsity_arg)
+                            ode_method, jac_sparsity_arg, max_step=max_step)
 
     T = float(gate.tau)
     breaks = [t0, T, t_end] if t0 < T < t_end else [t0, t_end]

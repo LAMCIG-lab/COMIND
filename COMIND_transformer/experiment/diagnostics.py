@@ -145,11 +145,79 @@ def fit_summary(est, X, groups: Dict[str, np.ndarray]) -> Dict[str, Any]:
         xv = x[:, idx][obs[:, idx]]
         out[f"x_frac_below_half_{name}"] = float(np.mean(xv < 0.5)) if xv.size else float("nan")
         out[f"x_frac_above_half_{name}"] = float(np.mean(xv > 0.5)) if xv.size else float("nan")
+    out.update(gate_diagnostics(est, traj=_trajectories(est)))
     if getattr(est, "restarts_", None):
         out["restarts"] = est.restarts_
         out["chosen_restart"] = est.chosen_restart_
         out["failed_all_restarts"] = est.failed_all_restarts_
     return out
+
+
+def gate_diagnostics(est, traj: Optional[np.ndarray] = None) -> Dict[str, Any]:
+    """Sparsity of f and curve shape, over connected nodes only (gated-forcing readouts).
+
+    ``f_frac_zero``: fraction of connected f_zb <= 1e-8 (per subtype and mean).
+    ``f_n90``: connected regions holding 90% of sum_b f_zb, per subtype.
+    ``traj_inflection_frac``: connected trajectories whose x'' turns from + to -
+    inside [0, t_max]. ``traj_linear_r2``: median R^2 of a straight line fit to
+    x_b(t) over the training beta range of each subtype (near 1 = linear look).
+    ``network_rate``: scalar_K * rho(K_conn) + mean connected kappa.
+    """
+    conn = est._connected_mask()
+    F = np.stack([np.ravel(f) for f in est.cluster_f]).astype(float)[:, conn]
+    kappa = np.ravel(np.asarray(est.final_kappa, float))
+    Z = F.shape[0]
+    traj = _trajectories(est) if traj is None else np.asarray(traj, float)  # (Z, T, B)
+    t = np.asarray(est.t_span, float)
+    frac_zero = (F <= ZERO).mean(axis=1)
+    n90 = []
+    for f in F:
+        tot = f.sum()
+        if tot <= 0:
+            n90.append(0)
+            continue
+        cum = np.cumsum(np.sort(f)[::-1]) / tot
+        n90.append(int(np.searchsorted(cum, 0.9 - 1e-12) + 1))
+    x = traj[:, :, conn]
+    d2 = np.diff(x, n=2, axis=1)
+    tol = 1e-9 * max(1.0, float(np.max(np.abs(d2))) if d2.size else 1.0)
+    infl = np.zeros(x.shape[0] * x.shape[2], dtype=bool)
+    for k, (z, b) in enumerate(np.ndindex(x.shape[0], x.shape[2])):
+        s = d2[z, :, b]
+        pos = np.flatnonzero(s > tol)
+        infl[k] = pos.size > 0 and np.any(s[pos[0]:] < -tol)
+    beta = np.asarray(getattr(est, "final_beta_", []), float)
+    assign = np.asarray(getattr(est, "final_assignments", []), int)
+    r2 = []
+    for z in range(Z):
+        bz = beta[assign == z] if beta.size else beta
+        if bz.size < 2 or np.ptp(bz) <= 0:
+            continue
+        sel = (t >= bz.min()) & (t <= bz.max())
+        if sel.sum() < 3:
+            continue
+        tt = t[sel]
+        for b in range(x.shape[2]):
+            y = x[z, sel, b]
+            if np.ptp(y) <= 1e-12:
+                continue
+            coef = np.polyfit(tt, y, 1)
+            resid = y - np.polyval(coef, tt)
+            r2.append(1.0 - np.sum(resid ** 2) / np.sum((y - y.mean()) ** 2))
+    Kc = np.asarray(est.K, float)[np.ix_(conn, conn)]
+    rho = float(np.max(np.abs(np.linalg.eigvals(Kc)))) if Kc.size else 0.0
+    gate_kind = getattr(est, "gate_kind", None)
+    return {
+        "gate_kind": "none" if gate_kind is None else str(gate_kind),
+        "gate_tau_effective": getattr(est, "gate_tau_effective_", None),
+        "f_frac_zero": float(frac_zero.mean()),
+        "f_frac_zero_by_subtype": frac_zero.tolist(),
+        "f_n90": n90,
+        "traj_inflection_frac": float(infl.mean()) if infl.size else float("nan"),
+        "traj_linear_r2": float(np.median(r2)) if r2 else float("nan"),
+        "network_rate": float(est.final_scalar_K) * rho + float(kappa[conn].mean() if conn.any() else 0.0),
+        "kappa_conn_mean": float(kappa[conn].mean()) if conn.any() else float("nan"),
+    }
 
 
 def lambda_f_max_report(est, X, search_range: List[float], seed: int) -> Dict[str, Any]:

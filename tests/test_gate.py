@@ -358,10 +358,24 @@ def test_validation():
     with pytest.raises(ValueError, match="gate_kind requires backend='jax'"):
         SubtypingEM(K=K, n_subtypes=2, backend="numpy", gate_kind="exp")
     with pytest.raises(ValueError, match="gate_kind must be"):
-        SubtypingEM(K=K, n_subtypes=2, backend="jax", gate_kind="pulse")
+        SubtypingEM(K=K, n_subtypes=2, backend="jax", gate_kind="ramp")
     with pytest.raises(ValueError, match="gate_tau"):
         SubtypingEM(K=K, n_subtypes=2, backend="jax", gate_kind="exp", gate_tau=0.0)
     with pytest.raises(ValueError, match="kappa_scope"):
         SubtypingEM(K=K, n_subtypes=2, backend="jax", kappa_scope="some")
     em = SubtypingEM(K=K, n_subtypes=2, backend="numpy")
     assert em._gate() is None and em.gate_kind is None
+
+
+def test_gate_diagnostics(fitted):
+    from COMIND_transformer.experiment.diagnostics import gate_diagnostics, json_safe
+    d = gate_diagnostics(fitted)
+    json_safe(d)
+    assert d["gate_kind"] == "exp" and d["gate_tau_effective"] == 2.0
+    assert 0.0 <= d["f_frac_zero"] <= 1.0 and len(d["f_n90"]) == 2
+    assert all(1 <= n <= B_CONN for n in d["f_n90"])
+    assert 0.0 <= d["traj_inflection_frac"] <= 1.0
+    # chain K: rho = 2 cos(pi / 5); kappa on connected nodes adds its mean
+    rho = 2 * np.cos(np.pi / 5)
+    k = np.asarray(fitted.final_kappa)[:B_CONN].mean()
+    assert np.isclose(d["network_rate"], fitted.final_scalar_K * rho + k)

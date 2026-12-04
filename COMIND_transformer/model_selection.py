@@ -4,7 +4,7 @@ from typing import Tuple
 
 import numpy as np
 
-from .utils import solve_system
+from .utils import gate_for_subtype, solve_system
 
 def count_bic_params(
     final_s,
@@ -133,7 +133,7 @@ def compute_sse_per_biomarker(
     X_pred_by_cluster = list(trajectories) if trajectories is not None else [
         solve_system(
             x0, np.ravel(cluster_f[subtype]), K, t_span, scalar_K, kappa,
-            ode_method=ode_method, gate=gate,
+            ode_method=ode_method, gate=gate_for_subtype(gate, subtype),
         )
         for subtype in range(n_subtypes)
     ]

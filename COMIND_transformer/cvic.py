@@ -19,6 +19,7 @@ from scipy.special import logsumexp
 
 from .utils import (
     beta_upper_from_followup,
+    gate_for_subtype,
     interp_uniform,
     make_beta_grid,
     ode_rhs_on_grid,
@@ -115,14 +116,15 @@ def subtype_trajs_and_dxdt(cluster_f, K, t_span, scalar_K, kappa, ode_method="LS
     x0 = np.zeros(n_biomarkers)
     for z in range(len(cluster_f)):
         f = np.ravel(cluster_f[z]).astype(np.float64)
+        gate_z = gate_for_subtype(gate, z)
         x = np.asarray(
             given[z] if given is not None
             else solve_system(x0, f, K, t_span, scalar_K, kappa, ode_method=ode_method,
-                              gate=gate),
+                              gate=gate_z),
             dtype=np.float64,
         )
         trajs.append(x)
-        dxdts.append(_dxdt_from_traj(x, f, K_eff, t_span, gate))
+        dxdts.append(_dxdt_from_traj(x, f, K_eff, t_span, gate_z))
     return trajs, dxdts
 
 

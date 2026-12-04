@@ -1,0 +1,48 @@
+# PPMI pooled PD + prodromal, gated forcing Phase 2: which parameters to fit.
+# Branch gated_f. Same data, zsym settings, seed and CV folds as 2026_11_17_PPMI_pooled_cvic
+# (W0): z-score inputs; the Hyposmia prodromal subgroup is dropped from fitting and tuning
+# (ppmi_pooled loader), only scored as val_hyposmia_lse. lambda_jsd searched as there.
+# Arms as in ../2026_12_01_ADNI_gate_params (2 x 2: gate none / exp x connected kappa zero / free).
+#   python scripts/run_experiment.py <this file> --arm A --n-subtypes 2 --smoke
+#   python scripts/submit_arms.py <this file> --n-subtypes 1 2 3 4 5 --workers 2 6 7 8 10
+#   python scripts/rescore_cvic.py <this folder> --arm A --n-subtypes 1 2 3 4 5
+#   python scripts/select_z.py <this folder>
+dataset: ppmi_pooled
+data_csv: $COMIND_DATA/ppmi/z_score
+connectome: $COMIND_DATA/iit_connectivity_matrix/connectome_experiment_10_19_2026/K_82_log_knn8_row.csv
+n_subtypes: 3
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0
+  s_upper: 3.0
+  scalar_K_center: 0.25
+  n_seeds: 3
+  seed_dose: 0.05
+n_init: 2
+objective: cv_lse
+cv_folds: 3
+cvic: true
+polish_f: true
+n_trials: 200
+n_startup_trials: 15
+worker_hours: 71.5
+arms:
+  G0:
+    estimator: {init_scalar_k_cap: 0.02}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_kappa: [1.0e-2, 1.0e4, true], lambda_scalar: [1.0e-2, 1.0e3, true], lambda_jsd: [1.0e-1, 1.0e3, true]}
+  G1:
+    estimator: {kappa_mode: "off", kappa_scope: connected}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_scalar: [1.0e-2, 1.0e3, true], lambda_jsd: [1.0e-1, 1.0e3, true]}
+  A:
+    estimator: {gate_kind: exp, kappa_mode: "off", kappa_scope: connected}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_scalar: [1.0e-2, 1.0e3, true], lambda_jsd: [1.0e-1, 1.0e3, true], gate_tau: [0.5, 10.0, true]}
+  B:
+    estimator: {gate_kind: exp}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_kappa: [1.0e-2, 1.0e4, true], lambda_scalar: [1.0e-2, 1.0e3, true], lambda_jsd: [1.0e-1, 1.0e3, true], gate_tau: [0.5, 10.0, true]}
