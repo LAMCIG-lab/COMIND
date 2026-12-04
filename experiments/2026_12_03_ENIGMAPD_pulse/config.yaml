@@ -1,0 +1,62 @@
+# ENIGMA-PD + PPMI prodromal, time-localized (pulse) forcing, arm P only. Branch gated_f.
+# Data, cohort, split, seed and estimator settings copied from
+# 2026_11_19_ENIGMAPD_zsym_cvic_s1to4_ppmistrat_nohypo (82 DK regions + clinical, Hyposmia excluded,
+# PPMI PD + prodromal 50 / 50 stratified on NSD x subgroup, zsym, s in [1, 4]); only the forcing and
+# the starting scalar_K differ (see NOTES.md):
+#   f_zb(t) = f_zb phi((t - o_zb) / w) / m(w), triweight phi, w = t_max sigma / (1 - sigma), t_max = 40.
+#   gate_sigma searched (log 0.01-0.95: w = 0.4 y .. 760 y); centres o_zb fitted with f
+#   (ridge lambda_offset = 1, bounds +-t_max); gate_scope all: clinical scores pulsed too;
+#   kappa free per region on every node.
+#   Start: dense ungated init (k-means f + small random f, centres 0); the starting scalar_K
+#   (init_scalar_k_cap, start = min(0.25, cap)) is searched over 0.02-0.25 instead of fixed.
+# On LONI (SGE):
+#   export COMIND_DATA=/ifs/loni/faculty/thompson/four_d/dsemchin/data
+#   python scripts/run_experiment.py <this file> --arm P --dry-run
+#   python scripts/run_experiment.py <this file> --arm P --n-subtypes 2 --smoke
+#   python scripts/submit_arms.py <this file> --scheduler sge --n-subtypes 1 2 3 4 5 --workers 6 12 20 28 30
+#   python scripts/rescore_cvic.py <this folder> --scheduler sge --arm P --n-subtypes 1 2 3 4 5
+#   python scripts/select_z.py <this folder>
+dataset: enigma_pd
+data_csv: $COMIND_DATA/enigma_pd   # DPMoSt base directory with analysis_<site>/data_<site>_pd.csv
+connectome: $COMIND_DATA/connectomes/K_82_log_knn8_row.csv
+n_subtypes: 3
+data:
+  sites: [ppmi_pd, ppmi_prodromal, singapore, stanford, oxford]
+  missing: mask
+  state: either      # TD / PIGD / UPDRS-III: OFF, else ON
+  split: ppmi_strat  # PPMI PD + prodromal 50 / 50 on NSD x subgroup; see enigma_pd.ppmi_strat_split
+  train_subgroups: []
+  exclude_subgroups: [Hyposmia]   # dropped entirely (not a genetic group)
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0   # s bounds [1, 4]
+  s_upper: 4.0
+  lambda_jsd: 0.0
+  scalar_K_center: 0.25
+  gate_kind: pulse
+  gate_scope: all
+  lambda_offset: 1.0
+n_init: 2
+objective: cv_lse
+cv_folds: 3
+cvic: true
+polish_f: true
+search_space:
+  lambda_f: [1.0e-2, 1.0e6, true]
+  lambda_kappa: [1.0e-2, 1.0e4, true]
+  lambda_scalar: [1.0e-2, 1.0e3, true]
+  gate_sigma: [1.0e-2, 0.95, true]
+  init_scalar_k_cap: [2.0e-2, 0.25, true]
+  scalar_K_center: [0.15, 0.4, true]   # centre of the lambda_scalar penalty (was fixed at 0.25)
+n_trials: 200
+n_startup_trials: 15
+worker_hours: 23.5   # below h_rt=24:00:00 in scripts/submit.sge
+arms:
+  P: {}
