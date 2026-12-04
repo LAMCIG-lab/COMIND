@@ -440,3 +440,38 @@ def test_validation():
         _pulse_em(lambda_offset=-1.0)
     with pytest.raises(ValueError, match="offsets"):
         make_gate_spec("exp", 2.0, _mask(), offsets=np.zeros(B))
+
+
+@pytest.mark.parametrize("start", ["peak", "onset"])
+def test_pulse_start_sets_centre_start_and_ridge_centre(pats, start):
+    """A huge ridge holds every gated centre at its start: 0 ("peak") or min(w, t_max) ("onset")."""
+    em = _pulse_em(pulse_start=start, lambda_offset=1e9, max_iter=1).fit(pats)
+    w = pulse_width(0.1, T_MAX)
+    expect = 0.0 if start == "peak" else min(w, T_MAX)
+    assert em._pulse_offset_center() == pytest.approx(expect)
+    conn = em._connected_mask()  # gate_scope "connected": only these are gated
+    np.testing.assert_allclose(em.pulse_offsets_[:, conn], expect, atol=1e-4)
+    assert np.isfinite(em.lse_final)
+
+
+def test_offset_center_is_inert_without_the_ridge(pats):
+    """With lambda_offset = 0 the ridge centre must not change a cluster step."""
+    a = _pulse_em(pulse_start="peak", lambda_offset=0.0, max_iter=1).fit(pats)
+    from COMIND_transformer.optimizer_jax import fit_theta_cluster_pulse_jax
+    flat = a._prepare_data(pats)
+    kw = dict(cluster_f=a.cluster_f, offsets=a.pulse_offsets_, gate=a._gate(),
+              assignments=np.asarray(a.final_assignments), s=np.asarray(a.final_s),
+              scalar_K=float(a.final_scalar_K), lambda_f=float(a.lambda_f), lambda_offset=0.0,
+              offset_bounds=a._pulse_offset_bounds(), beta_pred=np.asarray(a.final_beta_),
+              kappa=np.asarray(a.final_kappa), obs_weight=flat["obs_weight"])
+    args = (flat["X_obs"] - np.asarray(a.final_c)[None, :], flat["dt"], flat["ids"], a.K, a.t_span)
+    F0, O0 = fit_theta_cluster_pulse_jax(*args, offset_center=0.0, **kw)
+    F1, O1 = fit_theta_cluster_pulse_jax(*args, offset_center=3.0, **kw)
+    np.testing.assert_array_equal(O0, O1)
+    for f0, f1 in zip(F0, F1):
+        np.testing.assert_array_equal(f0, f1)
+
+
+def test_pulse_start_validation():
+    with pytest.raises(ValueError, match="pulse_start"):
+        _pulse_em(pulse_start="middle")

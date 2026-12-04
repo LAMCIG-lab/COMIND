@@ -3,7 +3,7 @@
 Hand-off for a Claude Code session that will launch this on LONI (SGE). Read `CLAUDE.md` at the repo root
 first (setup, conventions). Branch: `gated_f`. Config: `config.yaml` in this folder.
 
-**Status (2026-12-03): not submitted. Hold until the pulse-centre check below is resolved.**
+**Status (2026-12-03): ready to submit (pull `gated_f` first: it needs the `pulse_start` option). Not yet run.**
 
 ## Experiment
 
@@ -18,7 +18,8 @@ first (setup, conventions). Branch: `gated_f`. Config: `config.yaml` in this fol
 
   so f_zb is the mean forcing rate over a T-window. sigma -> 1 gives constant forcing (W0's model), sigma -> 0 a
   narrow seeding pulse at o_zb. Centres o_zb (one per subtype and node) are fitted with f in the cluster step,
-  with ridge `0.5 * lambda_offset * sum(o^2)` and bounds +-40 y. `gate_scope: all`: clinical scores are pulsed
+  with ridge `0.5 * lambda_offset * sum((o - o_0)^2)`, o_0 = min(w, 40) (`pulse_start: onset`), and bounds
+  +-40 y. `gate_scope: all`: clinical scores are pulsed
   like regions. kappa free per region on every node.
 - **Observation model and solver:** zsym, s fitted in [1, 4]; JAX RK4 (fit, transform and scoring), step
   0.05 y on t in [0, 40]; gradients by reverse-mode autodiff.
@@ -29,8 +30,10 @@ first (setup, conventions). Branch: `gated_f`. Config: `config.yaml` in this fol
 - **f:** the ungated dense k-means init, 2 restarts: restart 0 = data-driven f (0.002 - 0.03 per node, from
   k-means on the imaging patterns), restart 1 = small random f (0.005 - 0.02). No sparse seeds (`n_seeds` /
   `seed_dose` are for exp / step gates only). The restart with the lower penalized objective is kept.
-- **Pulse centres o_zb = 0** for every subtype and node: each pulse peaks at t = 0, so the forcing at t = 0 is
-  f / m(w), its maximum, and fades to 0 by t = w.
+- **Pulse centres o_zb = min(w, 40)** for every subtype and node (`pulse_start: onset`): each pulse lies wholly
+  on the timeline, so the forcing is 0 at t = 0, peaks at t = w and is 0 again from t = 2w. (The ADNI / PPMI
+  pulse runs used the default `pulse_start: peak`: centres at 0, forcing at its maximum at t = 0, with half of
+  each pulse cut off before the timeline.)
 - **kappa = 0** at the start (both restarts).
 - **scalar_K** starts at min(scalar_K_center, init_scalar_k_cap); both are Optuna dimensions (below).
 - **sigma** comes from Optuna; initial subject stages come from the patient dicts (`initial_beta`).
@@ -50,7 +53,7 @@ densities for the fresh-fold CVIC rescoring. `polish_f: true`.
 | `init_scalar_k_cap` | 0.02 - 0.25 | starting scalar_K = min(scalar_K_center, cap) (W0 fixed 0.02; ADNI / PPMI P used 0.25) |
 | `gate_sigma` | 0.01 - 0.95 | pulse width: w = 0.40 y .. 760 y (effectively constant) |
 
-Fixed: `lambda_offset` 1.0, centre bounds +-40, `gate_scope` all, `lambda_jsd` / `lambda_cog` / `lambda_beta` /
+Fixed: `lambda_offset` 1.0 (ridge centred on o = w), `pulse_start` onset, centre bounds +-40, `gate_scope` all, `lambda_jsd` / `lambda_cog` / `lambda_beta` /
 `lambda_c` 0, s in [1, 4], step 0.05, t_max 40, EM 25 - 80 iterations (stop at rel. change < 1e-4 for 5
 iterations), inner L-BFGS ftol 1e-7, n_init 2, seed 75.
 
@@ -81,14 +84,20 @@ Check before submitting:
 - Do not edit `COMIND_transformer/` while workers run (they import the working tree; each study saves
   `uncommitted.patch`).
 
-## Open issue: pulse centres barely move (check first)
+## Pulse centres: why `pulse_start: onset` (resolved 2026-12-03)
 
-In the ADNI / PPMI pulse runs (2026_12_03_ADNI_pulse, 2026_12_03_PPMI_pulse, on orpheus) the fitted centres stay
-within about 0 - 2 y of their start at 0 (best ADNI Z=3 trial: all 0.0), so the fitted model is in practice
-"forcing at its maximum at t = 0, decaying over w". Being tested (2026-12-03): one cluster step re-solved from the
-fitted point, with a tighter tolerance, with f and centres rescaled, and from spread centre starts. If the centres
-are stuck (lower loss with moved centres), the optimizer needs a fix (e.g. rescaled centres) on `gated_f` before
-this run; pull that fix first. Result: (to fill in)
+In the ADNI / PPMI pulse runs (default `pulse_start: peak`, centres start at 0) the fitted centres stayed within
+about 0 - 2 y of 0 (best ADNI Z=3 trial: all 0.0). Test on that trial (one cluster step, everything else held):
+- the production solve stops after 35 L-BFGS iterations on its relative-improvement rule (ftol 1e-7 of a loss of
+  ~1.6e5); the centres' gradient is small (1 - 10 per year), so the data barely pin the timing;
+- forced to continue (ftol 1e-14, 5000 iterations) the centres drift later (median +1.1 y, max 2.6 y, toward
+  o = w = 3.1 y) while the data fit gets slightly worse (SSE +39): the gain is a lower f penalty, because with
+  o = 0 half of each pulse lies before t = 0 and is wasted, so f has to be about twice as large;
+- rescaling f and the centres for the optimizer changed nothing.
+
+So the stopping rule works as intended; the start at 0 was the problem (a truncated pulse and a ridge pulling
+toward it). `pulse_start: onset` starts every centre at o = min(w, t_max) and centres the ridge there, so the pulse
+lies wholly on the timeline and moving a centre changes only the timing, not the share of the pulse that counts.
 
 ## Results
 

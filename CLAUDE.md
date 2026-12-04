@@ -55,12 +55,16 @@ a journal in `<experiment>/<arm>/k<Z>/`. Workers join a study and stop at `n_tri
 - Use `gate_scope: all` (clinical scores gated like imaging regions) and keep kappa free per
   region on every node (default kappa_mode, `lambda_kappa` searched). No kappa = 0 arms unless
   asked.
-- Pulse fits start from the ungated (dense) init with centres at 0. The sparse seed init
-  (`n_seeds`, `seed_dose`) applies only to exp / step gates (arms A / B of 2026_12_01).
+- Pulse fits start from the ungated (dense) init. `pulse_start` sets where the centres start and
+  where the `lambda_offset` ridge pulls them: `peak` (default, used by the 2026_12_03 ADNI / PPMI
+  runs) = 0, so half of each pulse lies before t = 0; `onset` = min(w, t_max), so the pulse lies
+  wholly on the timeline and g(0) = 0. Use `onset` for new runs (why: the ENIGMA-PD pulse NOTES).
+  The sparse seed init (`n_seeds`, `seed_dose`) applies only to exp / step gates (arms A / B of
+  2026_12_01).
 - Reference experiments: `experiments/2026_12_01_*_gate_params` (G0 ungated, G1, A, B) and
   `experiments/2026_12_03_*_pulse` (arm P); each NOTES.md has the design and notebook command.
-  New gate experiments should copy a pulse config (same data, seed and folds) so they pair with
-  these arms.
+  `experiments/2026_12_03_ENIGMAPD_pulse` (arm P, onset start) is the template for a new dataset:
+  copy that dataset's latest config and add the pulse keys and search dimensions.
 
 ## Tests
 

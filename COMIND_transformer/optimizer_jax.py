@@ -837,6 +837,7 @@ def fit_theta_cluster_pulse_jax(
     packed: Optional[tuple] = None,
     info: Optional[dict] = None,
     f_mask: Optional[np.ndarray] = None,
+    offset_center: float = 0.0,
 ) -> Tuple[List[np.ndarray], np.ndarray]:
     """
     Fit every subtype's pulse magnitudes ``f_z`` and pulse centres jointly
@@ -851,9 +852,13 @@ def fit_theta_cluster_pulse_jax(
     gate : utils.GateSpec
         The pulse gate (kind "pulse"); its own offsets are ignored.
     lambda_offset : float
-        Ridge ``0.5 * lambda_offset * sum(offsets**2)`` toward 0.
+        Ridge ``0.5 * lambda_offset * sum((offsets - offset_center)**2)``.
     offset_bounds : (float, float)
         Bounds for the free centres, in years.
+    offset_center : float
+        Centre of the ridge, in years (0 = pulse peak at t = 0). The jitted loss
+        carries ``0.5 * lambda_offset * sum(offsets**2)``; the shift is added here
+        exactly (a term linear in the offsets plus a constant).
     Other parameters as in ``fit_theta_cluster_all_jax``.
 
     Returns
@@ -916,6 +921,8 @@ def fit_theta_cluster_pulse_jax(
     K_j = jc.f64(K)
     hyp = jc.make_hyp(lambda_f=lambda_f, lambda_offset=lambda_offset)
     n_f = Z * n_biomarkers
+    c_off = float(offset_center)
+    lambda_offset = float(lambda_offset)
     guard = _Guard("fit_theta_cluster_pulse_jax")
 
     def objective(params):
@@ -934,9 +941,15 @@ def fit_theta_cluster_pulse_jax(
             n_steps=n_steps,
             gate=G,
         )
-        grad = np.concatenate([np.asarray(gF, dtype=np.float64).ravel(),
-                               np.asarray(gO, dtype=np.float64).ravel()])
-        return guard.check(float(loss), grad)
+        gO = np.asarray(gO, dtype=np.float64).ravel()
+        loss = float(loss)
+        if c_off != 0.0 and lambda_offset != 0.0:
+            # 0.5 l sum((o - c)^2) = 0.5 l sum(o^2) - l c sum(o) + 0.5 l c^2 n
+            o = params[n_f:]
+            loss += -lambda_offset * c_off * float(np.sum(o)) + 0.5 * lambda_offset * c_off ** 2 * o.size
+            gO = gO - lambda_offset * c_off
+        grad = np.concatenate([np.asarray(gF, dtype=np.float64).ravel(), gO])
+        return guard.check(loss, grad)
 
     result = minimize(
         objective,

@@ -16,6 +16,7 @@ GATE_KINDS = (None, "exp", "step", "pulse")
 GATE_SCOPES = ("connected", "all")
 # The pulse half-width w must cover at least this many solver steps.
 PULSE_MIN_STEPS = 5
+PULSE_STARTS = ("peak", "onset")  # pulse centres start (and ridge centre) at 0 or at w
 
 
 class GateSpec(NamedTuple):

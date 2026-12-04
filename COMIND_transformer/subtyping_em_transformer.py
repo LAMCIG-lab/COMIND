@@ -58,6 +58,7 @@ from .utils import (
     GATE_KINDS,
     GATE_SCOPES,
     PULSE_MIN_STEPS,
+    PULSE_STARTS,
     gate_for_subtype,
     gate_integral,
     make_gate_spec,
@@ -306,10 +307,13 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
     forcing rate over a T-window. ``gate_sigma -> 1`` is constant forcing,
     ``gate_sigma -> 0`` a seeding delta at ``o_zb``. The centres ``o_zb``
     (``pulse_offsets_``, (Z, B), years) are fitted with f in the cluster step,
-    with the ridge ``0.5 * lambda_offset * sum(o**2)``; ``gate_sigma`` is a
+    with the ridge ``0.5 * lambda_offset * sum((o - o_0)**2)``; ``gate_sigma`` is a
     hyperparameter like ``gate_tau``. Pulse fits start from the ungated init
-    (the family contains constant forcing) with every centre at 0, and need
-    ``w >= 5`` solver steps.
+    (the family contains constant forcing), and need ``w >= 5`` solver steps.
+    ``pulse_start`` sets the centres' start and ridge centre ``o_0``: ``"peak"``
+    (default) ``o_0 = 0``, so every pulse peaks at t = 0 and half of it lies
+    before the timeline; ``"onset"`` ``o_0 = min(w, t_max)``, so the whole pulse
+    lies on the timeline, starting from 0 at t = 0.
 
     ``gate_scope``: nodes the gate acts on, ``"connected"`` (default, as above)
     or ``"all"`` (clinical scores and other disconnected nodes too).
@@ -398,6 +402,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         gate_sigma: float = 0.5,
         gate_scope: str = "connected",
         lambda_offset: float = 1.0,
+        pulse_start: str = "peak",
     ):
         self.max_iter = max_iter
         self.t_max = t_max
@@ -509,6 +514,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         self.gate_sigma = gate_sigma
         self.gate_scope = gate_scope
         self.lambda_offset = lambda_offset
+        self.pulse_start = pulse_start
         self._validate_backend()
 
     def _validate_backend(self):
@@ -573,6 +579,8 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 )
             if not float(getattr(self, "lambda_offset", 1.0)) >= 0:
                 raise ValueError(f"lambda_offset must be >= 0, got {self.lambda_offset!r}")
+            if getattr(self, "pulse_start", "peak") not in PULSE_STARTS:
+                raise ValueError(f"pulse_start must be one of {PULSE_STARTS}, got {self.pulse_start!r}")
         if int(getattr(self, "n_seeds", 3)) < 1:
             raise ValueError(f"n_seeds must be >= 1, got {self.n_seeds!r}")
         if not float(getattr(self, "seed_dose", 0.05)) > 0:
@@ -637,6 +645,12 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         if getattr(self, "gate_scope", "connected") == "all":
             return np.ones(conn.size)
         return conn.astype(float)
+
+    def _pulse_offset_center(self) -> float:
+        """Start and ridge centre of the pulse centres (``pulse_start``), years."""
+        if getattr(self, "pulse_start", "peak") == "onset":
+            return float(min(self._gate_tau_eff(), float(self.t_max)))
+        return 0.0
 
     def _pulse_offset_bounds(self):
         """Bounds of a fitted pulse centre: [-t_max, t_max] years (the ridge keeps them near 0)."""
@@ -1905,9 +1919,11 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             assignments = rng.integers(0, self.n_subtypes, size=n_patients)
 
         kappa, scalar_K, cluster_f = self._conform_network(kappa, scalar_K, cluster_f)
-        # Pulse gate: every pulse centre starts at 0 and is fitted with f.
+        # Pulse gate: every pulse centre starts at _pulse_offset_center() (pulse_start)
+        # and is fitted with f.
         pulse_offsets = (
-            np.zeros((self.n_subtypes, n_biomarkers)) if self._is_pulse() else None
+            np.full((self.n_subtypes, n_biomarkers), self._pulse_offset_center())
+            if self._is_pulse() else None
         )
 
         beta = flat["initial_beta"]
@@ -2503,6 +2519,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 gate=self._gate(state["pulse_offsets"]),
                 lambda_offset=float(self.lambda_offset),
                 offset_bounds=self._pulse_offset_bounds(),
+                offset_center=self._pulse_offset_center(),
                 **cluster_kwargs,
             )
         else:
@@ -2918,6 +2935,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 gate=self._gate(),
                 lambda_offset=float(self.lambda_offset),
                 offset_bounds=self._pulse_offset_bounds(),
+                offset_center=self._pulse_offset_center(),
                 **cluster_kwargs,
             )
         else:
