@@ -1,0 +1,42 @@
+# PPMI pooled PD + prodromal, z-score inputs, zsym (s in [1, 3], c tied to -s, no min shift),
+# CVIC for choosing Z, lambda_jsd searched again. Loader: COMIND_transformer/experiment/ppmi_pooled.py
+#   - hyposmia prodromal subgroup never fitted or tuned on; scored as val_hyposmia_lse
+#   - 80/20 train/test (single-visit subjects included), stratified on cohort x subgroup x
+#     baseline NSD bin; CV folds stratified the same way
+#   - clinical MoCA / TD_mean / PIGD_mean: centred on the HC mean, scaled by the training SD
+#   python scripts/run_experiment.py <this file> --arm W0 --smoke
+#   python scripts/submit_arms.py <this file> --n-subtypes 1 2 3 4 5 --workers 5 11 19 28 35
+#   python scripts/rescore_cvic.py <this folder> --arm W0 --n-subtypes 1 2 3 4 5   # fresh-fold CVIC
+#   python scripts/select_z.py <this folder>   # ordered Tukey test on fresh-fold CVIC
+dataset: ppmi_pooled
+data_csv: $COMIND_DATA/ppmi/z_score
+connectome: $COMIND_DATA/iit_connectivity_matrix/connectome_experiment_10_19_2026/K_82_log_knn8_row.csv
+n_subtypes: 3
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0
+  s_upper: 3.0
+  init_scalar_k_cap: 0.02
+  scalar_K_center: 0.25
+n_init: 2
+objective: cv_lse
+cv_folds: 3
+cvic: true
+polish_f: true
+search_space:
+  lambda_f: [1.0e-2, 1.0e6, true]
+  lambda_kappa: [1.0e-2, 1.0e4, true]
+  lambda_scalar: [1.0e-2, 1.0e3, true]
+  lambda_jsd: [1.0e-1, 1.0e3, true]
+n_trials: 100
+n_startup_trials: 15
+worker_hours: 71.5
+arms:
+  W0: {}

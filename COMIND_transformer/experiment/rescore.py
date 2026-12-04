@@ -19,9 +19,9 @@ from typing import Optional, Tuple
 
 import numpy as np
 from sklearn.base import clone
-from sklearn.model_selection import KFold
 
 from .config import ExperimentConfig
+from .data import cv_splits
 from .selection import best_trial
 
 SEED_OFFSET = 1000
@@ -40,7 +40,7 @@ def rescore_fold(study_dir: str, fold: int, by: Optional[str] = "cv_cvic") -> st
     trial = best_trial(study_dir, by=by)
     data = load_dataset(cfg)
     seed = cfg.seed + SEED_OFFSET
-    splits = list(KFold(cfg.cv_folds, shuffle=True, random_state=seed).split(data.x_train))
+    splits = cv_splits(data, cfg.cv_folds, seed)
     train, test = splits[int(fold)]
     est = clone(build_estimator(cfg, data)).set_params(n_init=1, **trial.params)
     est.fit([data.x_train[i] for i in train])

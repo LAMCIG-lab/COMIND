@@ -26,18 +26,18 @@ from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend, JournalFileOpenLock
 from optuna.trial import TrialState
 from sklearn.base import clone
-from sklearn.model_selection import KFold, cross_validate
+from sklearn.model_selection import cross_validate
 
 from ..subtyping_em_transformer import SubtypingEM
-from . import adni, enigma_pd, ppmi
+from . import adni, enigma_pd, ppmi, ppmi_pooled
 from .config import ExperimentConfig
-from .data import Dataset, biomarker_weights
+from .data import Dataset, biomarker_weights, cv_splits
 from .diagnostics import (
     fit_summary, forecast_mse, held_out_scores, json_safe, lambda_f_max_report, make_cv_scorer,
 )
 from .manifest import write_manifest
 
-LOADERS = {"adni": adni, "ppmi": ppmi, "enigma_pd": enigma_pd}
+LOADERS = {"adni": adni, "ppmi": ppmi, "ppmi_pooled": ppmi_pooled, "enigma_pd": enigma_pd}
 STALE_SECONDS = 26 * 3600
 JOURNAL_RETRIES = 30
 
@@ -51,6 +51,17 @@ def build_estimator(cfg: ExperimentConfig, data: Dataset) -> SubtypingEM:
     """Base estimator; trials set the searched penalties on a clone."""
     kw = dict(cfg.estimator)
     kw.setdefault("s_mask", np.ones(len(data.x_cols), dtype=bool))
+    regions = kw.pop("f_free_regions", None)
+    if regions is not None:
+        # f is free only in columns whose name contains one of these substrings
+        # (case-insensitive); non-imaging biomarkers (clinical) always stay free.
+        subs = [str(r).lower() for r in regions]
+        mask = np.array([any(s in c.lower() for s in subs) for c in data.x_cols])
+        clinical = np.setdiff1d(np.arange(len(data.x_cols)), data.groups["imaging"])
+        mask[clinical] = True
+        if not mask[data.groups["imaging"]].any():
+            raise ValueError(f"f_free_regions {regions} match no imaging column")
+        kw["f_mask"] = mask
     return SubtypingEM(
         K=data.K, n_subtypes=cfg.n_subtypes, init="kmeans", n_init=cfg.n_init,
         random_state=cfg.seed, init_pattern_cols=data.groups["imaging"],
@@ -112,7 +123,7 @@ def make_objective(cfg: ExperimentConfig, data: Dataset, base: SubtypingEM, tria
         if cfg.uses_cv:
             # Same seed and same x_train for every Z, so every Z study sees the same folds,
             # which the ordered Tukey test (scripts/select_z.py) needs.
-            splits = list(KFold(cfg.cv_folds, shuffle=True, random_state=cfg.seed).split(data.x_train))
+            splits = cv_splits(data, cfg.cv_folds, cfg.seed)
             cv = cross_validate(clone(est).set_params(n_init=1), data.x_train, cv=splits,
                                 scoring=scorer, error_score="raise", return_estimator=cvic)
             for key, folds in cv.items():
