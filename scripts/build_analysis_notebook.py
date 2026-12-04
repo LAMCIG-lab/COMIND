@@ -64,7 +64,7 @@ N_TRIALS_TEXT = ("80 trials per Z, extended overnight to 200" if "s2to4" in EXP_
 N_CLIN = 0 if NO_CLIN else {"ADNI": 2, "PPMI": 3, "PPMI_POOLED": 3, "ENIGMAPD": 3}[DS]
 N_IMG = 14 if COMPOSITE else {"ADNI": 82, "PPMI": 82, "PPMI_POOLED": 82, "ENIGMAPD": 84}[DS]
 WEIGHTS = {
-    **{a: f"**Weights ({a}):** every biomarker counts equally in the loss." for a in ("A", "B", "G0", "G1")},
+    **{a: f"**Weights ({a}):** every biomarker counts equally in the loss." for a in ("A", "B", "G0", "G1", "P")},
     "W0": "**Weights (W0):** every biomarker counts equally in the loss.",
     "W50": f"**Weights (W50):** the {N_CLIN} clinical scores together carry half of the loss, so each one weighs "
            f"{N_IMG / max(N_CLIN, 1):.1f}x an imaging region. CV LSE and val LSE below are weighted (the fitted loss); "
