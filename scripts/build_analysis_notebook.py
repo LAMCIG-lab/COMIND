@@ -151,6 +151,7 @@ N_SUBTYPES = {N_SUB}
 code(f'''
 import json
 import os
+import sys
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -166,13 +167,12 @@ try:
 except ImportError:
     display = print
 
-import sys
 os.environ.setdefault("COMIND_DATA", "{COMIND_DATA}")
-sys.path.insert(0, "{ROOT}")   # the model code of the checkout that ran this experiment, not the kernel's install
+COMIND_ROOT = "{ROOT}"
+sys.path.insert(0, COMIND_ROOT)   # import this checkout's code, not wherever the env's editable install points
 from COMIND_transformer.experiment import results as R
 
 EXP_DIR = "{EXP}"
-COMIND_ROOT = "{ROOT}"
 ARM = "{ARM}"
 BUMP_K2 = {BUMP_K2}   # Tukey picks Z=2 -> use Z=3, or Z=4 if Z=3 has a higher CVIC than Z=2
 TRIAL = None         # None = the best trial (lowest search-fold CVIC) for that number of subtypes

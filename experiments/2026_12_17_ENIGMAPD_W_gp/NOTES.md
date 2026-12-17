@@ -4,7 +4,7 @@ For the Claude Code session that runs this on LONI (SGE). Read `CLAUDE.md` at th
 folder is complete except for `loss_cap` (step 4). No model code needs writing.
 
 **Status (2026-12-17): not run.** The whole chain (search, rescoring, choosing Z, notebook) was rehearsed on orpheus with
-made-up data in the DPMoSt file layout. Nothing has been run on the real ENIGMA-PD data or on LONI.
+made-up data in the DPMoSt file layout (arms WNJ and GR, Z = 1 - 3, shortened fits). Nothing has been run on the real ENIGMA-PD data or on LONI.
 
 ## What is run
 
@@ -46,8 +46,8 @@ expect the name `comind-optuna`.
 - **torch 2.5.1, CPU build.** It is the version the ADNI run used, and it runs on glibc 2.17 (CentOS 7; check with
   `ldd --version`). The official wheels from 2.6 on need glibc 2.28. Use the CPU index: the default one pulls several GB
   of CUDA libraries that the jobs never use.
-- Versions next to it on orpheus: python 3.10.18, optuna 4.9.0, jax / jaxlib 0.4.38, numpy 2.2.6, scipy 1.15.3. If optuna in
-  the clone is older, install 4.9.0 in both `comind` clones used for this run, not in `comind` itself while its jobs run.
+- Versions next to it on orpheus: python 3.10.18, optuna 4.9.0, jax / jaxlib 0.4.38, numpy 2.2.6, scipy 1.15.3. If `comind` has an
+  older optuna, tell Dan: the search and the rescoring (which runs in `comind`) read the same journal files.
 
 ## 2. Code
 
