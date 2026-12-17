@@ -16,7 +16,15 @@ GATE_KINDS = (None, "exp", "step", "pulse")
 GATE_SCOPES = ("connected", "all")
 # The pulse half-width w must cover at least this many solver steps.
 PULSE_MIN_STEPS = 5
-PULSE_STARTS = ("peak", "onset")  # pulse centres start (and ridge centre) at 0 or at w
+# Where the pulse centres start and where the lambda_offset ridge pulls them: "peak" = 0,
+# "onset" = min(w, T / 2), "width" = w (every pulse starts at t = 0, whatever its width).
+PULSE_STARTS = ("peak", "onset", "width")
+# Pulse half-width: "fixed" = one w from gate_sigma (a hyperparameter); otherwise log w is fitted
+# with f and the centres, one value per scope: all pulses, each subtype, each biomarker, or each
+# (subtype, biomarker).
+PULSE_SHAPES = ("fixed", "global", "subtype", "biomarker", "subtype_biomarker")
+# A fitted shape keeps sigma = w / (T + w) in this range (the range gate_sigma is searched over).
+PULSE_FIT_SIGMA_BOUNDS = (0.01, 0.95)
 
 
 class GateSpec(NamedTuple):
@@ -30,10 +38,11 @@ class GateSpec(NamedTuple):
         with the triweight ``phi(r) = (1 - r^2)^3`` on ``|r| < 1`` (C^2) and the
         normalization ``m(w)`` (``pulse_norm``) that makes ``f_b`` the mean forcing
         rate over a window of length T for every width.
-    tau : float
+    tau : float or np.ndarray
         tau (exp), T (step) or the pulse half-width w (pulse), in years. A step T
         should sit on the solver grid (``snap_gate_tau``) so no RK4 step straddles
-        the switch.
+        the switch. A pulse may give one width per pulse: (B,), or (Z, B) with one
+        row per subtype (fitted widths, ``pulse_shape``).
     mask : np.ndarray
         (B,) float, 1 = gated node, 0 = always on. Per node:
         ``g_b(t) = mask_b g(t) + (1 - mask_b)``.
@@ -41,8 +50,8 @@ class GateSpec(NamedTuple):
         Pulse only: pulse centres in years, (Z, B) with one row per subtype, or
         (B,) for one trajectory. None = every centre at 0. Single-trajectory
         solves take one subtype's row (``gate_for_subtype``).
-    norm : float
-        Pulse only: ``m(w)``; 1 for the other kinds.
+    norm : float or np.ndarray
+        Pulse only: ``m(w)``, same shape as ``tau``; 1 for the other kinds.
     """
 
     kind: str
@@ -58,11 +67,10 @@ def make_gate_spec(kind, tau, mask, offsets=None, norm=1.0) -> Optional[GateSpec
         raise ValueError(f"gate kind must be one of {GATE_KINDS}, got {kind!r}")
     if kind is None:
         return None
-    if not float(tau) > 0:
-        raise ValueError(f"gate tau must be > 0, got {tau!r}")
-    if not float(norm) > 0:
-        raise ValueError(f"gate norm must be > 0, got {norm!r}")
     mask = np.asarray(mask, dtype=float).ravel().copy()
+    tau, norm = _gate_scalar_or_rows(kind, tau, "tau", mask.size), _gate_scalar_or_rows(kind, norm, "norm", mask.size)
+    if np.ndim(tau) != np.ndim(norm) or np.shape(tau) != np.shape(norm):
+        raise ValueError(f"pulse tau and norm must have the same shape, got {np.shape(tau)} and {np.shape(norm)}")
     if offsets is not None:
         if kind != "pulse":
             raise ValueError("gate offsets are only used by the pulse gate")
@@ -70,15 +78,38 @@ def make_gate_spec(kind, tau, mask, offsets=None, norm=1.0) -> Optional[GateSpec
         if offsets.ndim not in (1, 2) or offsets.shape[-1] != mask.size:
             raise ValueError(f"pulse offsets must be (B,) or (Z, B) with B = {mask.size}, "
                              f"got {offsets.shape}")
-    return GateSpec(kind, float(tau), mask, offsets, float(norm))
+    if np.ndim(tau) == 2 and (offsets is None or offsets.shape != np.shape(tau)):
+        raise ValueError(f"(Z, B) pulse widths need (Z, B) offsets of the same shape, got "
+                         f"{None if offsets is None else offsets.shape} and {np.shape(tau)}")
+    return GateSpec(kind, tau, mask, offsets, norm)
+
+
+def _gate_scalar_or_rows(kind, value, name, n_biomarkers):
+    """A float, or (pulse only) a (B,) / (Z, B) float array; every entry > 0."""
+    arr = np.array(value, dtype=float)
+    if not np.all(arr > 0):
+        raise ValueError(f"gate {name} must be > 0, got {value!r}")
+    if arr.ndim == 0:
+        return float(arr)
+    if kind != "pulse":
+        raise ValueError(f"only the pulse gate takes an array {name}")
+    if arr.ndim not in (1, 2) or arr.shape[-1] != n_biomarkers:
+        raise ValueError(f"pulse {name} must be a float, (B,) or (Z, B) with B = {n_biomarkers}, "
+                         f"got {arr.shape}")
+    return arr
 
 
 def gate_for_subtype(gate, z: int):
-    """The gate subtype ``z``'s own solve uses: its row of pulse offsets; other gates unchanged."""
+    """The gate subtype ``z``'s own solve uses: its row of pulse offsets (and of the
+    pulse widths and norms when they are per subtype); other gates unchanged."""
     offsets = getattr(gate, "offsets", None)
     if offsets is None or np.ndim(offsets) == 1:
         return gate
-    return gate._replace(offsets=np.asarray(offsets, dtype=float)[int(z)])
+    out = gate._replace(offsets=np.asarray(offsets, dtype=float)[int(z)])
+    if np.ndim(gate.tau) == 2:
+        out = out._replace(tau=np.asarray(gate.tau, dtype=float)[int(z)],
+                           norm=np.asarray(gate.norm, dtype=float)[int(z)])
+    return out
 
 
 def pulse_width(sigma: float, T: float) -> float:
@@ -112,6 +143,35 @@ def pulse_norm(w: float, T: float) -> float:
         return 32.0 * w / (35.0 * T)
     rho = 0.5 * T / w
     return 1.0 - rho ** 2 + 0.6 * rho ** 4 - rho ** 6 / 7.0
+
+
+def pulse_norm_array(w, T: float) -> np.ndarray:
+    """``pulse_norm`` for every entry of an array of half-widths ``w``."""
+    w = np.asarray(w, dtype=float)
+    T = float(T)
+    rho = 0.5 * T / np.maximum(w, 0.5 * T)
+    wide = 1.0 - rho ** 2 + 0.6 * rho ** 4 - rho ** 6 / 7.0
+    return np.where(w <= 0.5 * T, 32.0 * w / (35.0 * T), wide)
+
+
+def pulse_scope_index(scope: str, n_subtypes: int, n_biomarkers: int) -> np.ndarray:
+    """
+    (Z, B) int map from each pulse to its fitted log-width (``pulse_shape``).
+
+    "global": every pulse shares entry 0; "subtype": entry z; "biomarker": entry b;
+    "subtype_biomarker": entry z * B + b. The number of fitted widths is ``max + 1``.
+    """
+    Z, B = int(n_subtypes), int(n_biomarkers)
+    zz, bb = np.meshgrid(np.arange(Z), np.arange(B), indexing="ij")
+    if scope == "global":
+        return np.zeros((Z, B), dtype=int)
+    if scope == "subtype":
+        return zz.astype(int)
+    if scope == "biomarker":
+        return bb.astype(int)
+    if scope == "subtype_biomarker":
+        return (zz * B + bb).astype(int)
+    raise ValueError(f"no fitted widths for pulse_shape {scope!r}; use one of {PULSE_SHAPES[1:]}")
 
 
 def gate_active(gate) -> bool:
@@ -150,9 +210,9 @@ def gate_values(t, gate) -> np.ndarray:
     m = np.asarray(gate.mask, dtype=float)
     if gate.kind == "pulse":
         off = np.zeros_like(m) if gate.offsets is None else np.asarray(gate.offsets, dtype=float)
-        if off.shape != m.shape:
-            raise ValueError(f"pulse gate_values needs (B,) offsets, got {off.shape}; "
-                             "pick one subtype with gate_for_subtype")
+        if off.shape != m.shape or np.ndim(gate.tau) == 2:
+            raise ValueError(f"pulse gate_values needs (B,) offsets and widths, got {off.shape} and "
+                             f"{np.shape(gate.tau)}; pick one subtype with gate_for_subtype")
         g = triweight((t[..., None] - off) / gate.tau) / gate.norm  # (B,) or (T, B)
         g = g if t.ndim == 0 else g.T
         return m * g + (1.0 - m) if t.ndim == 0 else m[:, None] * g + (1.0 - m)[:, None]
@@ -224,7 +284,7 @@ def _solve_system_gated(x0, f, K_eff, t_span, ode_method, jac_sparsity_arg, gate
 
     if gate.kind != "step":
         ode_system, jacobian_ode = make(lambda t: gate_values(t, gate))
-        max_step = gate.tau / 5.0 if gate.kind == "pulse" else np.inf
+        max_step = float(np.min(gate.tau)) / 5.0 if gate.kind == "pulse" else np.inf
         return _ivp_on_grid(ode_system, jacobian_ode, x0, t0, t_end, t_span,
                             ode_method, jac_sparsity_arg, max_step=max_step)
 

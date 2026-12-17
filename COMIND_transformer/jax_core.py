@@ -159,15 +159,17 @@ class Gate(NamedTuple):
     ----------
     code : int32 scalar
         0 none, 1 exp, 2 step, 3 pulse.
-    tau : float64 scalar
-        tau (exp), T (step) or the pulse half-width w (pulse), years.
+    tau : float64 scalar, or (B,) / (Z, B) for a pulse
+        tau (exp), T (step) or the pulse half-width w (pulse), years. A pulse
+        may carry one width per pulse (fitted widths); (Z, B) rows go to the
+        subtypes like the offsets.
     mask : float64 (B,)
         1 = gated node, 0 = always on.
     offsets : float64 (Z, B) or (B,)
         Pulse centres in years: one row per subtype (``solve_trajectories``
         hands each subtype its row) or one (B,) row for every subtype. Zeros
         and unused for the other kinds.
-    norm : float64 scalar
+    norm : float64 scalar, or the shape of ``tau``
         Pulse normalization ``m(w)`` (``utils.pulse_norm``); 1 otherwise.
     """
 
@@ -322,6 +324,10 @@ def solve_trajectories(
         Trajectories of shape (Z, T, B) with ``T = n_steps + 1``.
     """
     K_eff = scalar_K * K + jnp.diag(kappa)
+    if gate is not None and gate.tau.ndim == 2:  # static: per-subtype pulse widths and offsets
+        return jax.vmap(
+            lambda f, o, w, m: solve_rk4(f, K_eff, h, n_steps, gate._replace(offsets=o, tau=w, norm=m))
+        )(F, gate.offsets, gate.tau, gate.norm)
     if gate is not None and gate.offsets.ndim == 2:  # static: per-subtype pulse offsets
         return jax.vmap(
             lambda f, o: solve_rk4(f, K_eff, h, n_steps, gate._replace(offsets=o))
@@ -932,6 +938,99 @@ def cluster_loss_pulse(
     return loss + 0.5 * hyp.lambda_offset * jnp.sum(offsets ** 2)
 
 
+def pulse_norm_jax(w: jnp.ndarray, T: jnp.ndarray) -> jnp.ndarray:
+    """``utils.pulse_norm`` elementwise in JAX (differentiable in ``w``; C^2 in log w)."""
+    rho = 0.5 * T / jnp.maximum(w, 0.5 * T)
+    wide = 1.0 - rho ** 2 + 0.6 * rho ** 4 - rho ** 6 / 7.0
+    return jnp.where(w <= 0.5 * T, 32.0 * w / (35.0 * T), wide)
+
+
+# Antiderivative of the squared triweight (1 - r^2)^6 = sum_k C(6, k) (-1)^k r^(2k).
+_TRIWEIGHT_SQ_COEF = (1.0, -6.0, 15.0, -20.0, 15.0, -6.0, 1.0)
+
+
+def _triweight_sq_antiderivative(r: jnp.ndarray) -> jnp.ndarray:
+    return sum(c * r ** (2 * k + 1) / (2 * k + 1) for k, c in enumerate(_TRIWEIGHT_SQ_COEF))
+
+
+def pulse_rms_factor(centres: jnp.ndarray, W: jnp.ndarray, norm: jnp.ndarray, mask: jnp.ndarray,
+                     T: jnp.ndarray) -> jnp.ndarray:
+    """
+    ``max(1, RMS over [0, T])`` of each pulse gate ``phi((t - centre) / w) / m(w)``, shape like ``W``.
+
+    The gate's mean over [0, T] is 1 for a pulse that lies on the timeline (``m(w)``), so its RMS is
+    >= 1 there: 1 for a constant gate, ``sqrt(0.816 T / w)`` for a pulse of half-width ``w <= T / 2``
+    inside [0, T]. The floor of 1 keeps the dose penalty of ``cluster_loss`` for pulses partly or
+    wholly off the timeline. Exact (closed-form integral of the triweight squared); ungated nodes
+    (mask 0) give 1.
+    """
+    lo = jnp.clip((0.0 - centres) / W, -1.0, 1.0)
+    hi = jnp.clip((T - centres) / W, -1.0, 1.0)
+    ms = W * (_triweight_sq_antiderivative(hi) - _triweight_sq_antiderivative(lo)) / (norm ** 2 * T)
+    ms = mask * ms + (1.0 - mask)
+    return jnp.sqrt(jnp.maximum(ms, 1.0))
+
+
+def cluster_loss_pulse_shape(
+    F: jnp.ndarray,
+    onsets: jnp.ndarray,
+    log_w: jnp.ndarray,
+    s: jnp.ndarray,
+    kappa: jnp.ndarray,
+    scalar_K: jnp.ndarray,
+    beta_full: jnp.ndarray,
+    assign_full: jnp.ndarray,
+    data: PackedData,
+    K: jnp.ndarray,
+    hyp: Hyp,
+    h: jnp.ndarray,
+    n_steps: int,
+    gate: Gate,
+    T: jnp.ndarray,
+    shift: jnp.ndarray,
+    rms: jnp.ndarray = 0.0,
+) -> jnp.ndarray:
+    """
+    ``cluster_loss_pulse`` with every pulse's half-width fitted too.
+
+    ``rms`` = 1 (``forcing_penalty="rms"``) replaces the dose penalty ``lambda_f * sum(F)`` by
+    ``lambda_f * sum(F * pulse_rms_factor)``: the root-mean-square of the forcing over [0, T] instead
+    of its mean, so a narrow tall pulse costs more than the same dose spread out. ``rms`` = 0 is
+    the dose penalty.
+
+    Parameters
+    ----------
+    F : jnp.ndarray
+        Pulse magnitudes (mean forcing rates), shape (Z, B).
+    onsets : jnp.ndarray
+        Pulse positions relative to the ridge centre, shape (Z, B): the centre is
+        ``onsets + shift * w`` (``shift`` 1 for ``pulse_start="width"``: onsets = 0
+        puts each pulse's start at t = 0; 0 for ``"peak"``: the peak at t = 0).
+    log_w : jnp.ndarray
+        Log half-widths, shape (Z, B) (the scoped widths, already expanded).
+    gate : Gate
+        Pulse gate giving the mask; its widths, norms and offsets are replaced.
+    T : jnp.ndarray
+        Reference timescale of the normalization ``m(w)`` (t_max).
+    Other parameters as in ``cluster_loss``.
+
+    Returns
+    -------
+    jnp.ndarray
+        ``sum(r**2) + lambda_f * sum(F) + 0.5 * lambda_offset * sum(onsets**2)``:
+        the ridge pulls each centre to ``shift * w`` (its own width).
+    """
+    W = jnp.exp(log_w)
+    pulse = gate._replace(offsets=onsets + shift * W, tau=W, norm=pulse_norm_jax(W, T))
+    loss = cluster_loss(
+        F, s, kappa, scalar_K, beta_full, assign_full, data, K, hyp, h,
+        n_steps=n_steps, gate=pulse,
+    )
+    factor = pulse_rms_factor(pulse.offsets, W, pulse.norm, gate.mask, T)
+    loss = loss + rms * hyp.lambda_f * jnp.sum(F * (factor - 1.0))
+    return loss + 0.5 * hyp.lambda_offset * jnp.sum(onsets ** 2)
+
+
 def _gaussian_kernel(x: jnp.ndarray) -> jnp.ndarray:
     return jnp.exp(-0.5 * x ** 2) / jnp.sqrt(2.0 * jnp.pi)
 
@@ -1283,6 +1382,10 @@ _cluster_pulse_vg = jax.jit(
     jax.value_and_grad(cluster_loss_pulse, argnums=(0, 1)),
     static_argnames=("n_steps",),
 )
+_cluster_pulse_shape_vg = jax.jit(
+    jax.value_and_grad(cluster_loss_pulse_shape, argnums=(0, 1, 2)),
+    static_argnames=("n_steps",),
+)
 _beta_vg = jax.jit(
     jax.value_and_grad(beta_loss, argnums=0),
     static_argnames=("n_bins", "use_jsd", "auto_bandwidth"),
@@ -1301,6 +1404,7 @@ JITTED_FUNCTIONS = {
     "_shift_data_jit": _shift_data_jit,
     "_cluster_vg": _cluster_vg,
     "_cluster_pulse_vg": _cluster_pulse_vg,
+    "_cluster_pulse_shape_vg": _cluster_pulse_shape_vg,
     "_beta_vg": _beta_vg,
     "_recon_sse_jit": _recon_sse_jit,
     "_sse_matrix_jit": _sse_matrix_jit,
@@ -1311,4 +1415,4 @@ JITTED_FUNCTIONS = {
 
 TRANSFORM_ONLY_JITTED = ("_joint_grid_losses_jit", "_sse_rows_jit")
 # Compiled only by pulse-gate fits.
-PULSE_ONLY_JITTED = ("_cluster_pulse_vg",)
+PULSE_ONLY_JITTED = ("_cluster_pulse_vg", "_cluster_pulse_shape_vg")

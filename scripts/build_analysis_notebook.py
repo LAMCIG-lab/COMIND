@@ -64,12 +64,12 @@ N_TRIALS_TEXT = ("80 trials per Z, extended overnight to 200" if "s2to4" in EXP_
 N_CLIN = 0 if NO_CLIN else {"ADNI": 2, "PPMI": 3, "PPMI_POOLED": 3, "ENIGMAPD": 3}[DS]
 N_IMG = 14 if COMPOSITE else {"ADNI": 82, "PPMI": 82, "PPMI_POOLED": 82, "ENIGMAPD": 84}[DS]
 WEIGHTS = {
-    **{a: f"**Weights ({a}):** every biomarker counts equally in the loss." for a in ("A", "B", "G0", "G1")},
+    **{a: f"**Weights ({a}):** every biomarker counts equally in the loss." for a in ("A", "B", "G0", "G1", "P")},
     "W0": "**Weights (W0):** every biomarker counts equally in the loss.",
     "W50": f"**Weights (W50):** the {N_CLIN} clinical scores together carry half of the loss, so each one weighs "
            f"{N_IMG / max(N_CLIN, 1):.1f}x an imaging region. CV LSE and val LSE below are weighted (the fitted loss); "
            "the unweighted val LSE is shown next to them. CVIC does not use the weights.",
-}[ARM]
+}.get(ARM, f"**Weights ({ARM}):** every biomarker counts equally in the loss.")
 COHORT = {
     "ADNI": "CN A+, MCI A+ (and A? who became demented), AD A+ / A?; at least 2 MRI visits. "
             "CN A+ are in the main train / val split.",
@@ -136,9 +136,17 @@ Experiment `{EXP_NAME}` (see `config.yaml` / `NOTES.md` in this folder).
 
 **Plots are in ODE space, x in [0, 1],** unless a section says "raw z scale". Model curves are x(t).
 Observations are mapped with the inverse of the observation model, `{XOBS}`, and clipped to
-[0, 1] (values beyond +-s sit on the plateaus). The fit itself uses the raw z; the clipping is only for display
-(`CLIP_OBS`). The raw-z-scale sections repeat the spaghetti plots without any clipping or mapping.
+[0, 1] (values beyond +-s sit on the plateaus). The fit itself uses the raw z; the clipping is only for display.
+
+**Train / val:** wherever both are shown, train comes first (left or top) and val second, on the same axes.
+**Tests:** every statistic has a p-value, not corrected for the number of tests in this notebook.
 """)
+
+code(f'''
+# HOW MANY SUBTYPES? Set a number (1, 2, 3, 4 or 5) and run all cells: the whole notebook then shows the best trial
+# for that number (lowest search-fold CVIC). None = the number picked by the Tukey test.
+N_SUBTYPES = {N_SUB}
+''')
 
 code(f'''
 import json
@@ -148,8 +156,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
+from matplotlib.collections import LineCollection
 from matplotlib.lines import Line2D
-from scipy.stats import chi2_contingency, kendalltau, spearmanr
+from scipy.stats import chi2_contingency, kendalltau, norm, pearsonr, spearmanr
 from sklearn.metrics import adjusted_mutual_info_score
 
 try:
@@ -157,27 +166,52 @@ try:
 except ImportError:
     display = print
 
+import sys
 os.environ.setdefault("COMIND_DATA", "{COMIND_DATA}")
+sys.path.insert(0, "{ROOT}")   # the model code of the checkout that ran this experiment, not the kernel's install
 from COMIND_transformer.experiment import results as R
 
 EXP_DIR = "{EXP}"
 COMIND_ROOT = "{ROOT}"
 ARM = "{ARM}"
-N_SUBTYPES = {N_SUB}    # None = the Tukey choice below; set an int to inspect another Z
 BUMP_K2 = {BUMP_K2}   # Tukey picks Z=2 -> use Z=3, or Z=4 if Z=3 has a higher CVIC than Z=2
-TRIAL = None         # None = the chosen (lowest search-CVIC) trial of that Z
-CLIP_OBS = True      # clip observations to [0, 1] in ODE space
-MAX_PATIENTS = 500   # spaghetti plots: patients sampled per split
-TOP_N = 10           # regions in the "top trajectories" panels
+TRIAL = None         # None = the best trial (lowest search-fold CVIC) for that number of subtypes
+TOP_N = 10           # regions per list in "Regions by s and by subtype separation"
 CLINICAL = {CLINICAL}
 S_MID = {S_MID:g}            # middle of the s bounds (the starting s)
 SELECTION = "{SELECTION}"   # Z selection file in <arm>/ (z_selection_minz3.json = Tukey over Z >= 3)
 rng = np.random.default_rng(75)
+
+
+def perm_p(stat, a, b, n=2000):
+    """Permutation p-value: how often shuffling b gives a stat(a, b) at least as large as the observed one."""
+    a, b, r = np.asarray(a), np.asarray(b), np.random.default_rng(75)
+    obs = stat(a, b)
+    return (1 + sum(stat(a, r.permutation(b)) >= obs - 1e-12 for _ in range(n))) / (n + 1)
+
+
+def ami_test(a, b):
+    """Adjusted mutual information and its permutation p-value."""
+    if len(a) == 0 or len(set(a)) < 2 or len(set(b)) < 2:
+        return np.nan, np.nan
+    return adjusted_mutual_info_score(a, b), perm_p(adjusted_mutual_info_score, a, b)
+
+
+def formatted(df, formats):
+    """Copy of df with each listed column written as text (formats: column -> format string); missing values are blank."""
+    out = df.copy()
+    for col, f in formats.items():
+        out[col] = [f.format(v) if pd.notna(v) else "" for v in df[col]]
+    return out
 ''')
 
 md("## Choosing Z: ordered Tukey test on fresh-fold CVIC\n\n"
    "For each Z, the search picks its trial (lowest CVIC on the 3 search folds). That trial is then refit on a "
-   "fresh 3-fold split never used for picking, and those fresh-fold scores are what is shown and tested here.")
+   "fresh 3-fold split never used for picking, and those fresh-fold scores are what is shown and tested here.\n\n"
+   "The test starts at the smallest Z and moves on while **any** larger Z is clearly better, so a flat step does not stop "
+   "it if a later Z wins. Error bars are 95% intervals from differences paired by subject: left, against the chosen Z; "
+   "right, each step from Z to Z + 1. They cover which subjects are in the sample, not the luck of the search. The step "
+   "p-values are plain paired z tests, not corrected; the printed test lines are what chose Z.")
 
 code('''
 import re
@@ -224,22 +258,56 @@ for t_ in selection["tests"]:
           f"p={t_['p']:.4g} vs alpha {selection['alpha_per_test']:.4g} -> {verdict}")
 print(("Provisional (lowest in-study CVIC so far)" if LIVE else "Tukey choice") + f": Z = {selection['selected_n_subtypes']}")
 
-fig, ax = plt.subplots(figsize=(6, 3.5))
-ax.plot(z_table.index, z_table["CVIC"], "o-")
-ax.axvline(selection["selected_n_subtypes"], color="C3", linestyle="--", alpha=0.6,
-           label="provisional (lowest so far)" if LIVE else "Tukey choice")
-ax.set_xlabel("Z (number of subtypes)")
-ax.set_ylabel(("CVIC, search folds, live" if LIVE else "CVIC, fresh folds") + " (lower is better)")
+chosen = int(selection["selected_n_subtypes"])
+fig, axes = plt.subplots(1, 1 if LIVE else 2, figsize=(6 if LIVE else 12, 4), squeeze=False)
+ax = axes[0, 0]
+if not LIVE:
+    from COMIND_transformer.experiment.rescore import collect
+    subject_cvic = {z: -2 * collect(os.path.join(EXP_DIR, ARM, f"k{z}"))[0] for z in zs}
+
+    def improvement(small, large):
+        """CVIC improvement of the larger Z (+ = better), its SE and p, paired by subject."""
+        d = subject_cvic[small] - subject_cvic[large]
+        total, se = d.sum(), np.sqrt(len(d)) * d.std(ddof=1)
+        return {"improvement": total, "SE": se, "95% low": total - 1.96 * se, "95% high": total + 1.96 * se,
+                "p": 2 * norm.sf(abs(total) / se), "subjects better": np.mean(d > 0)}
+
+    pairs = list(zip(zs[:-1], zs[1:]))
+    skips = [(z, chosen) for z in zs if z < chosen and (z, chosen) not in pairs]
+    steps = pd.DataFrame({f"Z = {a} -> {b}": improvement(a, b) for a, b in pairs + skips}).T
+    display(formatted(steps, {**{c: "{:,.0f}" for c in ("improvement", "SE", "95% low", "95% high")}, "p": "{:.2g}",
+                              "subjects better": "{:.0%}"}))
+    ax.errorbar(zs, [cvic[z] for z in zs], yerr=[0 if z == chosen else 1.96 * improvement(z, chosen)["SE"] for z in zs],
+                fmt="o-", color="C0", ecolor="k", elinewidth=1.3, capsize=4)
+    ax2, n_steps = axes[0, 1], len(pairs)
+    shown = steps.iloc[:n_steps]
+    ax2.bar(range(n_steps), shown["improvement"], yerr=1.96 * shown["SE"], color="C0", alpha=0.6, capsize=5)
+    for i, (v, se, p) in enumerate(zip(shown["improvement"], shown["SE"], shown["p"])):
+        ax2.annotate(f"{v:,.0f}\\np={p:.1g}", (i, max(v + 1.96 * se, 0)), xytext=(0, 4), textcoords="offset points",
+                     ha="center", fontsize=9)
+    ax2.axhline(0, color="k", lw=0.8)
+    ax2.set_xticks(range(n_steps), [f"{a} \u2192 {b}" for a, b in pairs])
+    ax2.set(xlabel="step in Z", ylabel="CVIC improvement (higher is better)", title="Gain from each extra subtype")
+    ax2.margins(y=0.2)
+    ax2.grid(True, axis="y", alpha=0.3)
+else:
+    ax.plot(z_table.index, z_table["CVIC"], "o-")
+ax.axvline(chosen, color="C3", linestyle="--", alpha=0.6, label="provisional (lowest so far)" if LIVE else f"chosen by the test: Z = {chosen}")
+ax.set(xlabel="Z (number of subtypes)", ylabel=("CVIC, search folds, live" if LIVE else "CVIC, fresh folds") + " (lower is better)",
+       title="CVIC by number of subtypes")
 ax.set_xticks(zs)
 ax.grid(True, alpha=0.3)
-ax.legend(fontsize=8)
+ax.legend(fontsize=9)
 plt.tight_layout()
 plt.show()
 ''')
 
 code('''
-Z = int(N_SUBTYPES or selection["selected_n_subtypes"])
-if BUMP_K2 and not N_SUBTYPES and Z == 2:
+if N_SUBTYPES is not None and N_SUBTYPES not in best:
+    raise ValueError(f"N_SUBTYPES = {N_SUBTYPES!r}, but this arm has results for {sorted(best)}")
+Z = int(selection["selected_n_subtypes"] if N_SUBTYPES is None else N_SUBTYPES)
+print(f"Showing {Z} subtype(s): " + ("the Tukey choice" if N_SUBTYPES is None else f"set by N_SUBTYPES (the Tukey choice is {selection['selected_n_subtypes']})"))
+if BUMP_K2 and N_SUBTYPES is None and Z == 2:
     # Rule for this run: Z=2 is too coarse, so take Z=3, unless Z=3 scores worse (higher CVIC) than Z=2, then Z=4.
     Z = 3 if cvic.get(3, float("inf")) <= cvic[2] else 4
     print(f"Tukey picked Z=2; bump rule -> Z={Z}")
@@ -275,8 +343,8 @@ axes[0].set(xlabel="Optuna trial", ylabel="CV LSE", title=f"CV LSE by trial (Z={
 axes[0].legend(fontsize=8)
 
 colour_by = "lambda_kappa" if "lambda_kappa" in order else ("gate_tau" if "gate_tau" in order else None)
-sc = axes[1].scatter(order["lambda_f"], order["cv_lse"], s=14, cmap="viridis",
-                     c=np.log10(order[colour_by]) if colour_by else None)
+sc = axes[1].scatter(order["lambda_f"], order["cv_lse"], s=14,
+                     **({"c": np.log10(order[colour_by]), "cmap": "viridis"} if colour_by else {}))
 axes[1].set_xscale("log")
 axes[1].set(xlabel="lambda_f", ylabel="CV LSE", title="CV LSE vs lambda_f")
 if colour_by:
@@ -371,22 +439,25 @@ def clean(name):
 
 
 labels = [clean(n) for n in names]
-fig, axes = plt.subplots(Z, 1, figsize=(12, max(3.5, 3.0 * Z)), sharex=True, squeeze=False)
-for k, ax in enumerate(axes[:, 0]):
-    for b in img_idx:
-        ax.plot(t_span, traj[k, :, b], lw=0.7, alpha=0.35)
+fig, axes = plt.subplots(1, Z, figsize=(4.6 * Z, 3.8), sharex=True, sharey=True, squeeze=False)
+shade = plt.cm.turbo(np.linspace(0.03, 0.97, len(img_idx)))   # a region keeps its colour in every panel
+for k, ax in enumerate(axes[0]):
+    for c, b in zip(shade, img_idx):
+        ax.plot(t_span, traj[k, :, b], color=c, lw=0.8, alpha=0.6)
     for b in clin_idx:
         ax.plot(t_span, traj[k, :, b], lw=2, color="k", ls="--")
-    n_k = int(((subjects.split == "train") & (subjects.subtype == k)).sum())
-    ax.set(title=f"Subtype {k + 1} (n train = {n_k}); dashed = clinical", ylabel="x(t)", ylim=(-0.02, 1.02))
+    n_k = [int(((subjects.split == sp) & (subjects.subtype == k)).sum()) for sp in ("train", "val")]
+    ax.set(title=f"Subtype {k + 1} (train n={n_k[0]}, val n={n_k[1]})", xlabel="disease time (years)", ylim=(-0.02, 1.02))
     ax.grid(True, alpha=0.25)
-axes[-1, 0].set_xlabel("disease time (years)")
+axes[0, 0].set_ylabel("x(t); dashed = clinical")
 plt.tight_layout()
 plt.show()
 ''')
 
-md("## Top regional trajectories\n\nImaging regions ranked by the largest pairwise L2 distance between subtype curves of x(t) "
-   "(range of the curve for Z = 1).")
+md("## Regions by s and by subtype separation\n\nImaging regions only; a region can be in more than one list. "
+   "The first three lists rank regions by the fitted s (middle = around the median s). Separation = the largest "
+   "pairwise L2 distance between subtype curves x(t) (range of the curve for Z = 1). Every region is drawn in the "
+   "spaghetti figures below.")
 
 code('''
 w = np.gradient(t_span)
@@ -395,22 +466,17 @@ if Z > 1:
                           for i in range(Z) for j in range(i + 1, Z)) for b in range(B)])
 else:
     score = np.ptp(traj[0], axis=0)
-top = [b for b in np.argsort(score)[::-1] if b in set(img_idx)][:TOP_N]
-for rank, b in enumerate(top, 1):
-    print(f"{rank:2d}. {labels[b]:30s} score={score[b]:.3f}  s={s_par[b]:.2f}")
-
-n_cols, n_rows = 2, int(np.ceil(len(top) / 2))
-fig, axes = plt.subplots(n_rows, n_cols, figsize=(12, 2.6 * n_rows), sharex=True, squeeze=False)
-for ax, b in zip(axes.ravel(), top):
-    for k in range(Z):
-        ax.plot(t_span, traj[k, :, b], color=colors[k], lw=2, label=f"subtype {k + 1}")
-    ax.set(title=labels[b], ylabel="x(t)", ylim=(-0.02, 1.02))
-    ax.grid(True, alpha=0.25)
-for ax in axes.ravel()[len(top):]:
-    ax.set_visible(False)
-axes[0, 0].legend(fontsize=8)
-plt.tight_layout()
-plt.show()
+img = np.asarray(img_idx)
+by_s = img[np.argsort(s_par[img], kind="stable")]
+mid = max(0, (len(by_s) - TOP_N) // 2)
+top = img[np.argsort(-score[img], kind="stable")][:TOP_N]
+lists = {"lowest s": by_s[:TOP_N], "middle s": by_s[mid:mid + TOP_N], "highest s": by_s[::-1][:TOP_N],
+         "most separated subtypes": top}
+region_lists = pd.DataFrame({
+    name: pd.Series([f"{labels[b]}  s={s_par[b]:.2f}" + (f"  d={score[b]:.2f}" if name.startswith("most") else "")
+                     for b in idx_]) for name, idx_ in lists.items()})
+region_lists.index = pd.RangeIndex(1, len(region_lists) + 1, name="rank")
+print(region_lists.to_string(justify="left"))
 ''')
 
 ARM_EST = {**(CFG.get("estimator") or {}), **((((CFG.get("arms") or {}).get(ARM) or {}).get("estimator")) or {})}
@@ -420,8 +486,12 @@ PULSE = GATE_KIND == "pulse"
 GATE_ALL = ARM_EST.get("gate_scope", "connected") == "all"
 if PULSE:
     GATE_TEXT = ("the pulse `g_b(t) = phi((t - o_b) / w) / m(w)`, triweight `phi(r) = (1 - r^2)^3` on |r| < 1: "
-                 "half-width `w = T sigma / (1 - sigma)` (T = t_max; sigma searched), a fitted centre `o_b` per "
-                 "subtype and region, and `m(w)` making `f_b` the mean push over a T-window")
+                 "half-width `w = T sigma / (1 - sigma)` (T = t_max; "
+                 + ("sigma searched" if ARM_EST.get("pulse_shape", "fixed") == "fixed"
+                    else f"log w fitted per {ARM_EST.get('pulse_shape')}, starting from the searched sigma")
+                 + "), a fitted centre `o_b` per subtype and region"
+                 + (" pulled toward its own w (every pulse starts at t = 0)" if ARM_EST.get("pulse_start") == "width" else "")
+                 + ", and `m(w)` making `f_b` the mean push over a T-window")
 else:
     GATE_TEXT = "`g(t) = exp(-t / tau)`"
 GATE_TEXT += (" on every node, clinical scores included" if GATE_ALL
@@ -448,9 +518,23 @@ def gate_matrix(e, t, k):
             else np.ones((np.asarray(e.K).shape[0], len(t))))
 
 
+def pulse_w_label(e):
+    """Pulse half-width(s): the one w, or the fitted widths' median and range (pulse_shape)."""
+    W = getattr(e, "pulse_widths_", None)
+    if W is None:
+        return f"w = {e.gate_tau_effective_:.2f} y (sigma = {float(e.gate_sigma):.3f})"
+    W = np.asarray(W, float)
+    T_ = float(e.t_max)
+    if np.ptp(W) == 0.0:
+        return (f"w = {W.flat[0]:.2f} y (sigma = {W.flat[0] / (T_ + W.flat[0]):.3f}), fitted {e.pulse_shape}; "
+                f"start {e.gate_tau_effective_:.2f} y")
+    return (f"w fitted per {e.pulse_shape}: median {np.median(W):.2f} y, range {W.min():.2f}-{W.max():.2f} y; "
+            f"start {e.gate_tau_effective_:.2f} y")
+
+
 def gate_label(e):
     if getattr(e, "gate_kind", None) == "pulse":
-        return f"pulse w = {e.gate_tau_effective_:.2f} y (sigma = {float(e.gate_sigma):.3f})"
+        return "pulse " + pulse_w_label(e)
     if getattr(e, "gate_kind", None):
         return f"{e.gate_kind}, tau = {e.gate_tau_effective_:.2f} y"
     return "none"
@@ -499,96 +583,103 @@ w_ = np.asarray(est.subtype_prior_, float)
 print("prior-weighted:", {c: round(float(np.average(GR[c], weights=w_)), 3)
                          for c in ("f = 0", "accelerating share", "x at steepest", "network", "local kappa", "push f g")})
 ''')
-    md("### Gated forcing f g(t) for every biomarker\n\n"
-       "Each subtype's push `f_b g_b(t)` over disease time, one line per imaging region. Each region has the same "
-       "colour in every subtype panel (colour = region order in the data). The ten largest f are labelled"
-       + (" at their pulse peak. The clinical scores' f and pulse centres are printed below the plot." if PULSE else
-          ". Vertical dashed line: tau. The clinical scores' f (not gated) is printed below the plot."))
+    md("### Forcing f g(t) and what drives growth\n\n"
+       + ("Top: the forcing the EM started from (the kept restart's f, every centre at its start, one width from "
+          "`gate_sigma`). Middle" if PULSE else "Top")
+       + ": the fitted forcing, one line per imaging region, same colour for a region in every panel (colour = region "
+       "order in the data); the five largest f are labelled. "
+       + "Next: mean growth rate over connected regions split by source; dotted lines = the 5th and 95th percentile of "
+       "the subtype's training beta, so growth outside them is extrapolated."
+       + (" If centres or widths differ by over 0.5 y between regions, a last row shows centre against half-width (area ~ f)."
+          if PULSE else " Dashed line: tau."))
     code('''
 tt = np.asarray(est.t_span, float)
 Fz = np.stack([np.ravel(f) for f in est.cluster_f]).astype(float)
 conn = est._connected_mask()
-tau_eff = getattr(est, "gate_tau_effective_", None)
 conn_idx = np.flatnonzero(conn)
-region_colour = dict(zip(conn_idx, plt.cm.turbo(np.linspace(0.03, 0.97, len(conn_idx)))))   # same in every panel
-fig, axes = plt.subplots(1, Z, figsize=(6.5 * Z, 4.6), sharey=True, squeeze=False)
-for k, ax in enumerate(axes[0]):
-    push = Fz[k][:, None] * gate_matrix(est, tt, k)          # (B, T)
-    for b in conn_idx[np.argsort(Fz[k][conn])]:              # small f first, so large f draw on top
-        ax.plot(tt, push[b], color=region_colour[b], lw=0.9, alpha=0.85)
-    for b in np.argsort(Fz[k])[::-1][:10]:
-        if conn[b] and Fz[k][b] > 0:
-            i_ = int(np.argmax(push[b])) if est.gate_kind == "pulse" else 0
-            ax.annotate(names[b], (tt[i_], push[b, i_]), fontsize=6, xytext=(4, 0), textcoords="offset points",
-                        va="center")
-    if tau_eff and est.gate_kind != "pulse":
-        ax.axvline(tau_eff, color="C3", ls="--", lw=1.5, label=f"tau = {tau_eff:.2f} y")
-    ax.set_xlim(0, est.t_max)
-    ax.set(xlabel="disease time (years)", title=f"subtype {k + 1}: f g(t)  ({int((Fz[k][conn] > 1e-8).sum())} "
-           f"of {int(conn.sum())} regions pushed)")
-    ax.grid(True, alpha=0.3)
-    ax.legend(fontsize=8, loc="upper right")
-axes[0][0].set_ylabel("push f_b g_b(t)")
-plt.tight_layout()
-plt.show()
-clin_f = pd.DataFrame(Fz[:, ~conn].T, index=[names[b] for b in np.flatnonzero(~conn)],
-                      columns=[f"subtype {k + 1}" for k in range(Z)])
-if est.gate_kind == "pulse" and np.all(est._gate().mask[~conn] > 0):
-    O_ = np.asarray(est.pulse_offsets_, float)
+T_, is_pulse = float(est.t_max), est.gate_kind == "pulse"
+region_colour = dict(zip(conn_idx, plt.cm.turbo(np.linspace(0.03, 0.97, len(conn_idx)))))
+P_fit = np.stack([Fz[k][:, None] * gate_matrix(est, tt, k) for k in range(Z)])   # (Z, B, T): f g(t), per year
+forcing_rows = [("fitted", Fz, P_fit)]
+spread = False
+if is_pulse:
+    from COMIND_transformer.utils import pulse_norm_array, triweight
+    w0 = float(est.gate_tau_effective_)
+    O1 = np.asarray(est.pulse_offsets_, float)
+    W1 = (np.full((Z, B), w0) if getattr(est, "pulse_widths_", None) is None
+          else np.asarray(est.pulse_widths_, float).reshape(Z, B))
+    F0 = np.asarray(est.chosen_initial_f_, float).reshape(Z, B)
+    g0 = triweight((tt - float(est._pulse_offset_center())) / w0) / pulse_norm_array(np.array([[w0]]), T_).item()
+    forcing_rows.insert(0, ("start", F0, F0[:, :, None] * g0[None, None, :]))
+    on = Fz > 1e-8
+    spread = any(np.ptp(q[k][on[k]]) > 0.5 for q in (O1, W1) for k in range(Z) if on[k].any())
+    print("pulse widths: " + pulse_w_label(est))
+    q = lambda a, p: np.percentile(a, p) if a.size else np.nan
+    display(pd.DataFrame([{"subtype": k + 1, "pushed nodes": int(on[k].sum()),
+                           **{f"{name} {lab} (y)": q(a[k][on[k]], p) for name, a in (("w", W1), ("centre", O1))
+                              for lab, p in (("10%", 10), ("median", 50), ("90%", 90))}}
+                          for k in range(Z)]).set_index("subtype").round(2))
+
+n_rows = len(forcing_rows) + 1 + int(spread)
+fig, axes = plt.subplots(n_rows, Z, figsize=(4.6 * Z, 3.3 * n_rows), squeeze=False, sharex="row", sharey="row")
+for r, (title, F_, P_) in enumerate(forcing_rows):
     for k in range(Z):
-        clin_f[f"centre {k + 1} (y)"] = O_[k, ~conn]
-    print("clinical scores: pulse magnitude f and centre per subtype (pulsed like the regions)")
-else:
-    print("clinical scores: constant push f (not gated)")
-display(clin_f.round(4))
-''')
-    code('''
-# Gate over time, with each subtype's data window; mean growth rate by source over connected regions.
-tt = np.asarray(est.t_span, float)
+        ax = axes[r, k]
+        for b in conn_idx[np.argsort(F_[k][conn])]:          # small f first, so large f draw on top
+            ax.plot(tt, P_[k, b], color=region_colour[b], lw=0.9, alpha=0.8)
+        if title == "fitted":
+            big = [b for b in np.argsort(Fz[k])[::-1] if conn[b] and Fz[k][b] > 0][:5]
+            ax.text(0.97, 0.95, "largest f:\\n" + "\\n".join(labels[b] for b in big), transform=ax.transAxes, ha="right",
+                    va="top", fontsize=8)
+            if not is_pulse and getattr(est, "gate_tau_effective_", None):
+                ax.axvline(est.gate_tau_effective_, color="C3", ls="--", lw=1.2)
+        ax.set(xlim=(0, T_), title=f"subtype {k + 1}: {title} forcing")
+    axes[r, 0].set_ylabel("f g(t) (per year)")
+    axes[r, 0].set_ylim(0, 1.05 * max(P[:, conn].max() for _, _, P in forcing_rows))
+
 X = np.asarray(_trajectories(est), float)
-Kc = np.asarray(est.K, float); kap = np.ravel(np.asarray(est.final_kappa, float))
-Fz = np.stack([np.ravel(f) for f in est.cluster_f]).astype(float)
-idx = np.flatnonzero(est._connected_mask())
-fig, axes = plt.subplots(1, Z + 1, figsize=(4.2 * (Z + 1), 3.6))
-if est.gate_kind == "pulse":
-    # Where the pulses sit: each pushed region's centre, marker area ~ f.
-    O_ = np.asarray(est.pulse_offsets_, float)
-    for k in range(Z):
-        on = idx[Fz[k, idx] > 1e-8]
-        axes[0].scatter(O_[k, on], np.full(on.size, k + 1) + rng.uniform(-0.2, 0.2, on.size),
-                        s=8 + 400 * Fz[k, on] / max(Fz[:, idx].max(), 1e-300), color=colors[k], alpha=0.6)
-    axes[0].set(xlabel="pulse centre (years)", ylabel="subtype", yticks=range(1, Z + 1),
-                title=f"pulse centres (w = {tau_eff:.2f} y)")
-else:
-    axes[0].plot(tt, gate_matrix(est, tt, 0)[idx[0]], color="k")
-    axes[0].set(xlabel="disease time (years)", ylabel="g(t)", title=f"gate exp(-t / {tau_eff:.2f})")
+Kc, kap = np.asarray(est.K, float), np.ravel(np.asarray(est.final_kappa, float))
+r = len(forcing_rows)
 for k in range(Z):
-    bz = subjects.loc[(subjects.split == "train") & (subjects.subtype == k), "beta"]
-    if len(bz) > 1:
-        axes[0].axvspan(np.percentile(bz, 5), np.percentile(bz, 95), color=colors[k], alpha=0.15, label=f"subtype {k + 1} data")
-axes[0].legend(fontsize=7)
-for k in range(Z):
-    x = X[k].T; one = 1 - x
-    parts = {"network": one * (float(est.final_scalar_K) * Kc @ x), "local kappa": one * (kap[:, None] * x),
-             "push f g": one * (Fz[k][:, None] * gate_matrix(est, tt, k))}
-    ax = axes[k + 1]
-    ax.stackplot(tt, *[p[idx].mean(axis=0) for p in parts.values()], labels=list(parts),
+    x = X[k].T
+    parts = {"network": (1 - x) * (float(est.final_scalar_K) * Kc @ x), "local kappa": (1 - x) * (kap[:, None] * x),
+             "push f g": (1 - x) * P_fit[k]}
+    ax = axes[r, k]
+    ax.stackplot(tt, *[p[conn_idx].mean(axis=0) for p in parts.values()], labels=list(parts),
                  colors=["#4C72B0", "#55A868", "#C44E52"], alpha=0.8)
     bz = subjects.loc[(subjects.split == "train") & (subjects.subtype == k), "beta"]
     if len(bz) > 1:
-        for q in (5, 95):
-            ax.axvline(np.percentile(bz, q), color="k", ls=":", lw=1)
-    ax.set(xlabel="disease time (years)", ylabel="mean dx/dt (connected)", title=f"subtype {k + 1}: growth by source")
-    ax.legend(fontsize=7)
-for ax in axes:
+        for q_ in (5, 95):
+            ax.axvline(np.percentile(bz, q_), color="k", ls=":", lw=1)
+    ax.set(xlim=(0, T_), title=f"subtype {k + 1}: growth by source")
+axes[r, 0].set_ylabel("mean dx/dt (per year)")
+axes[r, 0].legend(fontsize=8, loc="upper right")
+if spread:
+    for k in range(Z):
+        ax = axes[r + 1, k]
+        ax.scatter(O1[k, on[k]], W1[k, on[k]], s=8 + 200 * Fz[k, on[k]] / max(Fz.max(), 1e-300), color=colors[k], alpha=0.6)
+        ax.set(yscale="log", title=f"subtype {k + 1}: centre vs width", xlabel="pulse centre (years)")
+    axes[r + 1, 0].set_ylabel("half-width w (years)")
+for ax in axes[r]:
+    ax.set_xlabel("disease time (years)")
+for ax in axes.ravel():
     ax.grid(True, alpha=0.3)
 plt.tight_layout()
 plt.show()
+
+clin_f = pd.DataFrame(Fz[:, ~conn].T, index=[names[b] for b in np.flatnonzero(~conn)],
+                      columns=[f"f subtype {k + 1}" for k in range(Z)])
+if len(clin_f):
+    print("clinical scores: forcing f per subtype" + ("" if is_pulse and np.all(est._gate().mask[~conn] > 0)
+                                                      else " (constant push, not gated)"))
+    display(clin_f.round(4))
 ''')
-    md("### Against the other arms (each at its own chosen Z)\n\n"
-       "Fresh-fold CVIC for each arm's chosen Z (from its `z_selection.json`), paired by subject against this arm "
+    md("### Against the other arms\n\n"
+       "Fresh-fold CVIC of each arm, at its own Tukey choice of Z, or at the same Z as this notebook when `N_SUBTYPES` "
+       "is set; paired by subject against this arm "
        "(same fresh folds): difference = other arm - this arm, so positive means this arm is better. SE from the "
-       "subject-level differences. Shape and drivers are prior-weighted over subtypes."
+       "subject-level differences; p from the paired z test (diff / SE). It covers the choice of subjects, not the luck "
+       "of the search. Shape and drivers are prior-weighted over subtypes."
        + (f" Also arms of {', '.join(os.path.basename(c) for c in COMPARE)} (same data, seed and folds)." if COMPARE else ""))
     code('''
 from COMIND_transformer.experiment.rescore import collect
@@ -604,7 +695,9 @@ for exp_dir in [EXP_DIR] + COMPARE_DIRS:
     for other in sorted(d for d in os.listdir(exp_dir) if os.path.exists(os.path.join(exp_dir, d, "z_selection.json"))):
         with open(os.path.join(exp_dir, other, "z_selection.json")) as f_:
             sel_o = json.load(f_)
-        z_o = int(sel_o["selected_n_subtypes"])
+        z_o = int(sel_o["selected_n_subtypes"]) if N_SUBTYPES is None else Z
+        if str(z_o) not in sel_o["best_trials"]:
+            continue   # that arm was not run at this Z
         st_o = os.path.join(exp_dir, other, f"k{z_o}")
         ll_o, _, ids_o, _ = collect(st_o)
         e_o = SubtypingEM.load(os.path.join(st_o, "trials", "%04d.npz" % int(sel_o["best_trials"][str(z_o)]["trial"])))
@@ -615,6 +708,7 @@ for exp_dir in [EXP_DIR] + COMPARE_DIRS:
             assert list(ids_o) == list(ids_here), f"{name}: rescore folds hold other subjects"
             d_ = -2 * (ll_o - ll_here)
             r_["diff vs this arm"] = d_.sum(); r_["SE"] = np.sqrt(len(d_)) * d_.std(ddof=1)
+            r_["p"] = 2 * norm.sf(abs(r_["diff vs this arm"]) / r_["SE"]) if r_["SE"] > 0 else np.nan
         r_.update({c: float(np.average(gr[c], weights=w_o)) for c in
                    ("f = 0", "regions 50% f", "accelerating share", "x at steepest", "network", "local kappa", "push f g")})
         r_["gate"] = gate_label(e_o)
@@ -625,177 +719,109 @@ else:
     print("no z_selection.json in any arm yet")
 '''.replace("__COMPARE__", repr(COMPARE)))
 
-md("## Observed data on disease time (spaghetti, ODE space)\n\n"
-   "Each line is one patient (a dot when it has one visit), placed at its fitted / inferred beta and coloured by "
-   f"subtype; observations are `{XOBS}`. Thick lines are the model x(t).")
+md("## Observed data on disease time (spaghetti)\n\n"
+   "First the top regions (the \"most separated subtypes\" list above, most separated first), then every biomarker in "
+   "data order; one figure per split, fitted s in each title. Each thin line is one patient (a dot when "
+   "it has one visit) at its fitted / inferred beta, coloured by subtype; thick lines are the model. "
+   f"`SCALE = \"z\"`: the values the model is fitted on ({RAW_LABEL}, clinical {CLIN_LABEL}; worse is positive), dotted "
+   f"lines = the model's plateaus. `SCALE = \"x\"`: ODE space, `{XOBS}`, clipped to [0, 1].")
 
 code('''
-V = R.visits(t, clip=CLIP_OBS)   # id, split, subtype, time = beta + dt, biomarker, value (z), x (ODE space)
-raw = R.visits(t, clip=False) if CLIP_OBS else V
+SCALE = "z"          # "z" = as fitted, unclipped; "x" = ODE space, clipped to [0, 1]
+Z_LIM = (-4.2, 5.2)  # y range when SCALE = "z"
+GRID_COLS = 12 if B > 40 else 6
+
+V = R.visits(t, clip=False)   # id, split, subtype, time = beta + dt, biomarker, value (z), x (ODE space)
 for split in ("train", "val"):
-    r = raw[raw.split == split]
-    print(f"{split}: {len(r)} observations; x < 0: {np.mean(r.x < 0):.1%}, x > 1: {np.mean(r.x > 1):.1%} "
-          f"(beyond the -s / +s plateaus{', clipped' if CLIP_OBS else ''})")
+    r = V[V.split == split]
+    print(f"{split}: {len(r)} observations, {np.mean(r.x < 0):.1%} below the lower plateau, {np.mean(r.x > 1):.1%} above the upper one; "
+          f"{int(((r.value < Z_LIM[0]) | (r.value > Z_LIM[1])).sum())} lie outside the drawn z range {Z_LIM}")
 
 
-def spaghetti(split, cols, title):
-    sv = V[V.split == split]
-    ids = sv.id.unique()
-    if len(ids) > MAX_PATIENTS:
-        ids = rng.choice(ids, MAX_PATIENTS, replace=False)
-    sv = sv[sv.id.isin(set(ids))]
-    n_cols, n_rows = 2, int(np.ceil(len(cols) / 2))
-    fig, axes = plt.subplots(n_rows, n_cols, figsize=(12, 2.8 * n_rows), sharex=True, squeeze=False)
-    for ax, b in zip(axes.ravel(), cols):
-        for pid, g in sv[sv.biomarker == names[b]].groupby("id"):
-            g = g.sort_values("time")
-            ax.plot(g.time, g.x, color=colors[int(g.subtype.iloc[0])], lw=0.8, alpha=0.5,
-                    marker="." if len(g) == 1 else None, ms=3)
-        for k in range(Z):
-            ax.plot(t_span, traj[k, :, b], color=colors[k], lw=2.8)
-        ax.set(title=f"{labels[b]} (s={s_par[b]:.2f})", ylabel="x", ylim=(-0.03, 1.03))
-        ax.grid(True, alpha=0.25)
+def spaghetti_grid(split, cols=None, n_cols=GRID_COLS, size=(2.15, 1.75), font=8.5, what="", scale=SCALE):
+    """One panel per biomarker index in ``cols`` (None = all)."""
+    cols = list(range(B)) if cols is None else list(cols)
+    sv = V[V.split == split].sort_values("time")
+    y = sv["value"] if scale == "z" else sv["x"].clip(0, 1)
+    sv = sv.assign(y=y)
+    curves = R.trajectories(est, z_scale=scale == "z")[1]
+    n_rows = int(np.ceil(len(cols) / n_cols))
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(size[0] * n_cols, size[1] * n_rows + 0.8), sharex=True, sharey=True,
+                             squeeze=False)
+    by_marker = dict(list(sv.groupby("biomarker")))
     for ax in axes.ravel()[len(cols):]:
         ax.set_visible(False)
-    for ax in axes[-1, :]:
-        ax.set_xlabel("disease time = beta + follow-up (years)")
-    axes[0, 0].legend(handles=[Line2D([0], [0], color=colors[k], lw=2, label=f"subtype {k + 1}") for k in range(Z)],
-                      fontsize=7)
-    fig.suptitle(f"{title} (n = {len(ids)} patients)", y=1.005)
-    plt.tight_layout()
+    for b, ax in zip(cols, axes.ravel()):
+        segs, cols, dots = [], [], []
+        for _, g in by_marker.get(names[b], sv.iloc[:0]).groupby("id"):
+            c = colors[int(g.subtype.iloc[0])]
+            if len(g) > 1:
+                segs.append(g[["time", "y"]].to_numpy()); cols.append(c)
+            else:
+                dots.append((g.time.iloc[0], g.y.iloc[0], c))
+        ax.add_collection(LineCollection(segs, colors=cols, linewidths=0.5, alpha=0.35))
+        if dots:
+            ax.scatter([d[0] for d in dots], [d[1] for d in dots], c=[d[2] for d in dots], s=3, alpha=0.5, linewidths=0)
+        for k in range(Z):
+            ax.plot(t_span, curves[k, :, b], color="white", lw=2.6)
+            ax.plot(t_span, curves[k, :, b], color=colors[k], lw=1.5)
+        if scale == "z":
+            for level in {"zsym": (-s_par[b], s_par[b])}.get(getattr(est, "obs_model", ""), (s_par[b],)):
+                ax.axhline(level, color="k", ls=":", lw=0.7)
+        ax.set_title(f"{labels[b]}\\ns={s_par[b]:.2f}", fontsize=font, pad=2)
+        ax.tick_params(labelsize=font - 1.5)
+        ax.grid(True, alpha=0.2)
+    axes[0, 0].set(xlim=(0, float(sv.time.max()) + 0.5), ylim=(-0.03, 1.03) if scale == "x" else Z_LIM)
+    fig.supxlabel("disease time = beta + follow-up (years)", fontsize=11)
+    fig.supylabel("z (worse is positive)" if scale == "z" else "x (ODE space)", fontsize=11)
+    name = {"train": "Train", "val": "Validation"}[split]
+    fig.legend(handles=[Line2D([0], [0], color=colors[k], lw=3, label=f"subtype {k + 1}") for k in range(Z)],
+               loc="upper right", ncol=Z, fontsize=11, frameon=False)
+    fig.suptitle(f"{name}{what} (n = {sv.id.nunique()} patients)", fontsize=15, x=0.02, ha="left")
+    plt.tight_layout(rect=(0.012, 0, 1, 0.99))
     plt.show()
 
 
-spaghetti("val", top, "Holdout: top regions")
-spaghetti("train", top, "Train: top regions")
-''')
-
-code(f'''
-clin_cols = [names.index(c) for c in CLINICAL if c in names]   # empty when clinical scores are not biomarkers
-if clin_cols:
-    spaghetti("val", clin_cols, "Holdout: clinical ({CLIN_LABEL}, ODE space)")
-    spaghetti("train", clin_cols, "Train: clinical ({CLIN_LABEL}, ODE space)")
-''')
-
-md("### Regions by fitted s (ODE space)")
-
-code('''
-SPLIT = "both"   # "train", "val", or "both"
-
-img = np.asarray(img_idx)
-cols = img[np.argsort(s_par[img])[::-1]][:10]
-print("largest s")
-for rank, b in enumerate(cols, 1):
-    print(f"{rank:2d}. {labels[b]:30s} s={s_par[b]:.2f}")
-
-splits = ("train", "val") if SPLIT == "both" else (SPLIT,)
-if set(splits) - {"train", "val"}:
-    raise ValueError("SPLIT must be 'train', 'val', or 'both'")
-for split in splits:
-    spaghetti(split, cols, f"{split}: largest s")
+for split in ("train", "val"):
+    spaghetti_grid(split, top, n_cols=5, size=(3.7, 3.1), font=11, what=f": top {len(top)} regions")
 ''')
 
 code('''
-SPLIT = "both"   # "train", "val", or "both"
-
-img = np.asarray(img_idx)
-cols = img[np.argsort(np.abs(s_par[img] - S_MID))][:10]
-print(f"closest to s = {S_MID:g}")
-for rank, b in enumerate(cols, 1):
-    print(f"{rank:2d}. {labels[b]:30s} s={s_par[b]:.2f}  |s-{S_MID:g}|={abs(s_par[b] - S_MID):.3f}")
-
-splits = ("train", "val") if SPLIT == "both" else (SPLIT,)
-if set(splits) - {"train", "val"}:
-    raise ValueError("SPLIT must be 'train', 'val', or 'both'")
-for split in splits:
-    spaghetti(split, cols, f"{split}: s closest to {S_MID:g}")
-''')
-
-md("## Observed data on the raw z scale (no clipping)\n\n"
-   f"Observations are the z values the model is fitted on ({RAW_LABEL} and clinical {CLIN_LABEL}, sign-flipped "
-   "so worse is positive); curves are the model prediction `s (2 x(t) - 1)`; dotted lines are its plateaus at "
-   "+-s; the grey line is 0. Each title gives the share of observations beyond +-s, which is the share clipped "
-   "in the ODE-space plots.")
-
-code('''
-SHOW_ORIGINAL_SIGN = False   # True: plot the original sign (imaging atrophy negative); curves are flipped to match
-
-_sign = -1.0 if SHOW_ORIGINAL_SIGN else 1.0
-_t_span, _z_traj = R.trajectories(t.est, z_scale=True)    # (Z, T, B)
-_V_raw = R.visits(t, clip=False)                          # "value" = z as fitted, never clipped
-_rng_raw = np.random.default_rng(75)
-
-
-def spaghetti_raw(split, cols, title, max_patients=MAX_PATIENTS):
-    sv = _V_raw[_V_raw.split == split]
-    ids = sv.id.unique()
-    if len(ids) > max_patients:
-        ids = _rng_raw.choice(ids, max_patients, replace=False)
-    sv = sv[sv.id.isin(set(ids))]
-    n_rows = int(np.ceil(len(cols) / 2))
-    fig, axes = plt.subplots(n_rows, 2, figsize=(12, 2.8 * n_rows), sharex=True, squeeze=False)
-    for ax, b in zip(axes.ravel(), cols):
-        obs = sv[sv.biomarker == names[b]]
-        for pid, g in obs.groupby("id"):
-            g = g.sort_values("time")
-            ax.plot(g.time, _sign * g.value, color=colors[int(g.subtype.iloc[0])], lw=0.8, alpha=0.5,
-                    marker="." if len(g) == 1 else None, ms=3)
-        for k in range(Z):
-            ax.plot(_t_span, _sign * _z_traj[k, :, b], color=colors[k], lw=2.8)
-        for level in (-s_par[b], s_par[b]):
-            ax.axhline(_sign * level, color="k", ls=":", lw=1)
-        ax.axhline(0, color="0.6", lw=0.8)
-        beyond = np.mean(np.abs(obs.value) > s_par[b]) if len(obs) else np.nan
-        ax.set_title(f"{labels[b]}  (s={s_par[b]:.2f}, {beyond:.0%} of obs beyond +/-s)", fontsize=10)
-        ax.set_ylabel("z (original sign)" if SHOW_ORIGINAL_SIGN else "z (worse positive)")
-        ax.grid(True, alpha=0.25)
-    for ax in axes.ravel()[len(cols):]:
-        ax.set_visible(False)
-    for ax in axes[-1, :]:
-        ax.set_xlabel("disease time = beta + follow-up (years)")
-    handles = [Line2D([0], [0], color=colors[k], lw=2, label=f"subtype {k + 1}") for k in range(Z)]
-    handles.append(Line2D([0], [0], color="k", ls=":", lw=1, label="model plateau (+/- s)"))
-    axes[0, 0].legend(handles=handles, fontsize=7)
-    fig.suptitle(f"{title}: raw z scale, unclipped (n = {len(ids)} patients)", y=1.005)
-    plt.tight_layout()
-    plt.show()
-
-
-spaghetti_raw("val", top, "Holdout: top regions")
-spaghetti_raw("train", top, "Train: top regions")
-''')
-
-code(f'''
-if clin_cols:
-    spaghetti_raw("val", clin_cols, "Holdout: clinical ({CLIN_LABEL})")
-    spaghetti_raw("train", clin_cols, "Train: clinical ({CLIN_LABEL})")
+spaghetti_grid("train")
 ''')
 
 code('''
-SPLIT = "both"   # "train", "val", or "both"
-
-img = np.asarray(img_idx)
-cols = img[np.argsort(s_par[img])[::-1]][:10]
-splits = ("train", "val") if SPLIT == "both" else (SPLIT,)
-for split in splits:
-    spaghetti_raw(split, cols, f"{split}: largest s")
-''')
-
-code('''
-SPLIT = "both"   # "train", "val", or "both"
-
-img = np.asarray(img_idx)
-cols = img[np.argsort(np.abs(s_par[img] - S_MID))][:10]
-splits = ("train", "val") if SPLIT == "both" else (SPLIT,)
-for split in splits:
-    spaghetti_raw(split, cols, f"{split}: s closest to {S_MID:g}")
+spaghetti_grid("val")
 ''')
 
 if DS == "ADNI":
-    md("## CSF pTau vs disease time\n\nPer visit: CSF pTau against disease time (beta + follow-up). Per subject: "
-       "baseline pTau (`PTAU_bl`) against beta. Values like `<8` are read as 8.")
+    md("## Amyloid-negative people: a comparison group\n\n"
+       "From here on, figures have a third group next to train and validation: amyloid-negative people (A-) with at least "
+       "two MRIs. The fitted model places them; they were never used to fit it or to choose Z. "
+       "The figures use those with MCI or AD at baseline. Cognitively normal people and people with memory complaints only "
+       "(CN, SMC) are shown just in the violin plots, with their own correlations printed after the clinical validation; "
+       "CN who defined the imaging W-scores are left out everywhere, because they look normal by construction. "
+       "Read this group as a specificity check (is a finding about Alzheimer's, or about decline in general?), not as "
+       "validation. The model gives everyone a subtype, also people whose disease may be something else.")
+    md("## CSF pTau vs beta (Pearson)\n\nFigure: each subject's baseline pTau (`PTAU_bl`) against beta, with one line per subtype (dashed = extrapolated beyond its data). Table: the same "
+       "correlation per subtype, and over every visit with a pTau value against disease time (beta + follow-up). Visits "
+       "of one person are not independent, so the per-visit p-value comes from a regression with standard errors "
+       "clustered by subject. Values like `<8` are read as 8. The last line tests whether r differs between groups (Fisher z).")
     code('''
-VM = R.visit_metadata(t)
+import statsmodels.api as sm
+from COMIND_transformer.experiment import adni
+
+neg_patients = adni.load_amyloid_negative(t.cfg.data_csv, [str(p["id"]) for p in t.data.x_train])
+neg_group = lambda p: "neg_cu" if np.asarray(p["DX_bl"])[0] in ("CN", "SMC") else "neg"   # cu = no impairment at baseline
+neg_rows = []
+for p, q in zip(neg_patients, est.transform(neg_patients)):
+    n_vis = len(p["dt"])
+    neg_rows.append(pd.DataFrame({k: np.asarray(v) for k, v in p.items() if k not in ("X_obs", "dt", "cog", "initial_beta", "id")
+                                  and np.ndim(v) == 1 and len(v) == n_vis}).assign(
+        id=str(p["id"]), split=neg_group(p), subtype=int(q["subtype"]), beta=float(q["beta"]),
+        time=float(q["beta"]) + np.asarray(p["dt"], float)))
+VM = pd.concat([R.visit_metadata(t), *neg_rows], ignore_index=True)
+SPLITS = ("train", "val", "neg")
 
 
 def csf(x):
@@ -805,146 +831,336 @@ def csf(x):
 VM["PTAU_num"] = csf(VM["PTAU"])
 base = VM.sort_values("time").groupby(["split", "id"]).first().reset_index()
 base["PTAU_bl_num"] = csf(base["PTAU_bl"])
+SPLIT_NAME = {"train": "Train", "val": "Validation", "neg": "Amyloid-negative MCI/AD", "neg_cu": "Amyloid-negative CN/SMC"}
+for split in ("neg", "neg_cu"):
+    print(SPLIT_NAME[split], "by baseline diagnosis:", base[base.split == split].DX_bl.value_counts().to_dict())
+p_text = lambda p: f"p={p:.2g}" if p >= 1e-4 else f"p={p:.0e}"
 
-fig, axes = plt.subplots(2, 2, figsize=(12, 8))
-for i, split in enumerate(("train", "val")):
-    v = VM[(VM.split == split) & np.isfinite(VM.PTAU_num)]
-    b = base[(base.split == split) & np.isfinite(base.PTAU_bl_num)]
+
+def clustered_p(x, y, groups):
+    """p of the slope of y on x (the test of Pearson r) with standard errors clustered by subject."""
+    return float(sm.OLS(y, sm.add_constant(x)).fit(cov_type="cluster", cov_kwds={"groups": pd.factorize(groups)[0]}).pvalues[1])
+
+
+fig, axes = plt.subplots(1, 3, figsize=(20, 6), sharex=True, sharey=True)
+ptau_rows = []
+
+
+def fit_line(ax, d, color, label, lw=2.0):
+    """Least-squares line over the whole axis: solid where d has data, dashed where it is extrapolated."""
+    if len(d) < 3:
+        return
+    r, p = pearsonr(d.beta, d.PTAU_bl_num)
+    line = np.poly1d(np.polyfit(d.beta, d.PTAU_bl_num, 1))
+    inside, whole = np.array([d.beta.min(), d.beta.max()]), np.array([0.0, float(est.t_max)])
+    ax.plot(whole, line(whole), color=color, lw=lw * 0.7, ls="--", alpha=0.8)
+    ax.plot(inside, line(inside), color=color, lw=lw, label=f"{label}: r={r:.2f}, {p_text(p)} (n={len(d)})")
+
+
+for ax, split in zip(axes, SPLITS):
+    b_all = base[(base.split == split) & np.isfinite(base.PTAU_bl_num)]
+    v_all = VM[(VM.split == split) & np.isfinite(VM.PTAU_num)]
+    for k in [None] + list(range(Z)):
+        b_ = b_all if k is None else b_all[b_all.subtype == k]
+        v_ = v_all if k is None else v_all[v_all.subtype == k]
+        row_ = {"split": split, "subtype": "all" if k is None else k + 1, "n subjects": len(b_)}
+        if len(b_) > 2:
+            row_["r (baseline)"], row_["p (baseline)"] = pearsonr(b_.beta, b_.PTAU_bl_num)
+        row_["n visits"] = len(v_)
+        if len(v_) > 2 and v_.id.nunique() > 2:
+            row_["r (visits)"] = pearsonr(v_.time, v_.PTAU_num)[0]
+            row_["p (visits, clustered)"] = clustered_p(v_.time.to_numpy(float), v_.PTAU_num.to_numpy(float), v_.id)
+        ptau_rows.append(row_)
+        if k is not None:
+            ax.scatter(b_.beta, b_.PTAU_bl_num, s=16, alpha=0.65, color=colors[k], linewidths=0)
+            fit_line(ax, b_, colors[k], f"subtype {k + 1}")
+    fit_line(ax, b_all, "k", "all", lw=1.5)
+    ax.set(title=f"{SPLIT_NAME[split]} (Pearson)", xlabel="beta (years)", xlim=(0, float(est.t_max) + 0.5),
+           ylim=(0, 1.05 * base.PTAU_bl_num.max()))
+    ax.legend(fontsize=9, loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=2, frameon=False)
+    ax.grid(True, alpha=0.3)
+axes[0].set_ylabel("CSF pTau at baseline (pg/mL)")
+plt.tight_layout()
+plt.show()
+ptau_table = pd.DataFrame(ptau_rows).set_index(["split", "subtype"])
+display(formatted(ptau_table, {c: "{:.2f}" if c.startswith("r") else "{:.2g}" for c in ptau_table if c[:2] in ("r ", "p ")}))
+for split in ("train", "val"):
+    (n1, r1), (n2, r2) = (ptau_table.loc[(q, "all"), ["n subjects", "r (baseline)"]] for q in (split, "neg"))
+    z_ = (np.arctanh(r1) - np.arctanh(r2)) / np.sqrt(1 / (n1 - 3) + 1 / (n2 - 3))
+    print(f"r differs between {SPLIT_NAME[split]} and {SPLIT_NAME['neg']}: {r1:.2f} vs {r2:.2f}, {p_text(2 * norm.sf(abs(z_)))}")
+''')
+    md("## Subtype associations\n\nBaseline diagnosis, latest-visit diagnosis and APOE4 alleles by subtype. Each column "
+       "adds to 100%; counts in brackets. External checks only: none of these were used to fit or select. "
+       "`p (perm)` shuffles the subtype labels and is the one to read when a table is sparse (expected count < 5). "
+       "Train and validation hold only A+ and unknown (A?) people; the third row is amyloid-negative people with MCI or AD.")
+    code('''
+first_valid = lambda s: s.dropna().iloc[0] if s.notna().any() else np.nan
+per = VM.sort_values("time").groupby(["split", "id"]).agg(
+    subtype=("subtype", "first"), latest_dx=("DX", lambda s: s.dropna().iloc[-1] if s.notna().any() else np.nan),
+    dx_bl=("DX_bl", first_valid), APOE4=("APOE4", first_valid)).reset_index()
+per["APOE4"] = pd.to_numeric(per["APOE4"], errors="coerce").map(lambda a: f"{a:.0f}" if np.isfinite(a) else np.nan)
+per["APOE4 carrier"] = per["APOE4"].map({"0": "no", "1": "yes", "2": "yes"})
+
+
+def association(d, col):
+    """Chi-square, permutation p, Cramer's V and AMI of one variable against subtype."""
+    d = d.dropna(subset=[col])
+    ct = pd.crosstab(d[col], d.subtype)
+    if min(ct.shape) < 2:
+        return {"n": len(d)}
+    chi2, p, dof, expected = chi2_contingency(ct, correction=False)
+    a, b = pd.factorize(d[col])[0], d.subtype.to_numpy(int)
+    e = np.outer(np.bincount(a), np.bincount(b, minlength=Z)) / len(a)
+    e = np.where(e > 0, e, np.inf)
+    fast = lambda a_, b_: ((np.bincount(a_ * Z + b_, minlength=e.size).reshape(e.shape) - e) ** 2 / e)[np.isfinite(e)].sum()
+    ami, ami_p = ami_test(a, b)
+    return {"n": len(d), "chi2": chi2, "dof": dof, "p": p, "p (perm)": perm_p(fast, a, b, 5000),
+            "min expected": expected.min(), "Cramer's V": np.sqrt(chi2 / (len(d) * (min(ct.shape) - 1))),
+            "AMI": ami, "AMI p": ami_p}
+
+
+PANELS = [("dx_bl", "Baseline DX", ["CN", "SMC", "EMCI", "LMCI", "MCI", "AD"]),
+          ("latest_dx", "Latest DX", ["CN", "MCI", "Dementia"]), ("APOE4", "APOE4 alleles", ["0", "1", "2"])]
+assoc = {}
+fig, axes = plt.subplots(len(SPLITS), len(PANELS), figsize=(5.2 * len(PANELS), 3.6 * len(SPLITS)), squeeze=False)
+for i, split in enumerate(SPLITS):
+    g = per[per.split == split]
+    for j, (col, title, order_) in enumerate(PANELS):
+        d = g.dropna(subset=[col])
+        ct = pd.crosstab(d[col], d.subtype).reindex(index=[o for o in order_ if o in set(d[col])], columns=range(Z), fill_value=0)
+        pct = 100 * ct / ct.sum().replace(0, np.nan)
+        res = assoc[split, title] = association(g, col)
+        note = np.array([[f"{pct.iat[r, c]:.0f}%\\n({ct.iat[r, c]})" for c in range(Z)] for r in range(len(ct))])
+        ax = axes[i, j]
+        sns.heatmap(pct, ax=ax, annot=note, fmt="", cmap="Blues", vmin=0, vmax=100, linewidths=0.5, linecolor="white",
+                    cbar=False, annot_kws={"fontsize": 10})
+        test = (f"chi2={res['chi2']:.1f}, {p_text(res['p'])}, perm {p_text(res['p (perm)'])}" if "chi2" in res else "no test")
+        ax.set_title(f"{SPLIT_NAME[split]}: {title} (n={res['n']})\\n{test}", fontsize=11)
+        ax.set_xticklabels([f"subtype {k + 1}" for k in range(Z)], rotation=0)
+        ax.set_yticklabels(ax.get_yticklabels(), rotation=0)
+        ax.set(xlabel="", ylabel="")
+    assoc[split, "APOE4 carrier (0 vs 1+)"] = association(g, "APOE4 carrier")
+plt.tight_layout()
+plt.show()
+assoc_table = pd.DataFrame(assoc).T
+assoc_table.index.names = ["split", "variable"]
+display(formatted(assoc_table, {**{c: "{:.2g}" for c in ("p", "p (perm)", "AMI p")}, "n": "{:.0f}", "dof": "{:.0f}", "chi2": "{:.1f}",
+                                "min expected": "{:.1f}", "Cramer's V": "{:.2f}", "AMI": "{:.3f}"}))
+''')
+    md("### Disease time by baseline diagnosis\n\nKendall tau-b and Spearman rho on the diagnosis order "
+       "CN < SMC < EMCI < LMCI < AD (an unspecified MCI counts as LMCI). The amyloid-negative panel includes CN and SMC.")
+    code('''
+dx_rank = {"CN": 0, "SMC": 1, "EMCI": 2, "LMCI": 3, "MCI": 3, "AD": 4, "Dementia": 4}
+d = base.dropna(subset=["DX_bl", "beta"]).copy()
+d["DX_bl"] = d["DX_bl"].astype(str)
+d["rank"] = d["DX_bl"].map(dx_rank)
+d = d[d["rank"].notna()]
+fig, axes = plt.subplots(1, 3, figsize=(19, 4.6), sharey=True)
+for ax, split in zip(axes, SPLITS):
+    g = d[d.split.isin(["neg", "neg_cu"])] if split == "neg" else d[d.split == split]
+    present = sorted(set(g.DX_bl), key=lambda c: (dx_rank[c], c))   # only the diagnoses this group has
+    sns.violinplot(data=g, x="DX_bl", y="beta", order=present, ax=ax, inner="box", cut=0, color="0.85")
     for k in range(Z):
-        axes[i, 0].scatter(v.time[v.subtype == k], v.PTAU_num[v.subtype == k], s=10, alpha=0.5, color=colors[k],
-                           label=f"subtype {k + 1}")
-        axes[i, 1].scatter(b.beta[b.subtype == k], b.PTAU_bl_num[b.subtype == k], s=12, alpha=0.6, color=colors[k])
-    rv = spearmanr(v.time, v.PTAU_num) if len(v) > 2 else None
-    rb = spearmanr(b.beta, b.PTAU_bl_num) if len(b) > 2 else None
-    axes[i, 0].set(title=f"{split}: pTau per visit vs disease time" + (f"  rho={rv.correlation:.2f} (n={len(v)})" if rv else ""),
-                   xlabel="disease time (years)", ylabel="CSF pTau")
-    axes[i, 1].set(title=f"{split}: baseline pTau vs beta" + (f"  rho={rb.correlation:.2f} (n={len(b)})" if rb else ""),
-                   xlabel="beta (years)", ylabel="CSF pTau (baseline)")
+        gk = g[g.subtype == k]
+        ax.scatter(gk.DX_bl.map(present.index) + rng.uniform(-0.22, 0.22, len(gk)), gk.beta, s=9, alpha=0.6, color=colors[k],
+                   label=f"subtype {k + 1}", linewidths=0, zorder=3)
+    kt, sp = kendalltau(g["rank"], g.beta), spearmanr(g["rank"], g.beta)
+    counts = g.DX_bl.value_counts()
+    ax.set_xticks(range(len(present)), [f"{c}\\n(n={int(counts.get(c, 0))})" for c in present])
+    ax.set_title(f"{'Amyloid-negative' if split == 'neg' else SPLIT_NAME[split]} (n={len(g)}): tau-b={kt.statistic:.2f}, {p_text(kt.pvalue)};  "
+                 f"rho={sp.statistic:.2f}, {p_text(sp.pvalue)}", fontsize=11)
+    ax.set(xlabel="baseline diagnosis", ylabel="beta (years)" if split == "train" else "")
+    ax.grid(True, axis="y", alpha=0.3)
+axes[0].legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+''')
+    md("## Clinical validation on measures the model never saw\n\n"
+       "**Stage here is re-estimated from each person's first visit only** (the beta used elsewhere is fitted to all of "
+       "their visits, so it would leak the future into these tests).\n\n"
+       "- **Unseen measures:** Pearson r of first-visit stage with FDG-PET, CDR-SB, FAQ, amyloid PET and CSF within the "
+       "first year. CDR-SB and FAQ are not in the model but overlap with MoCA / ADAS13, which are; FDG does not.\n"
+       "- **Conversion:** people with MCI at the first visit, time to a dementia diagnosis, Cox model, hazard ratio per SD "
+       "of stage. MCI subjects with unknown amyloid are in this cohort only if they later became demented, so the A+ only "
+       "row is the fair one.\n"
+       "- **Decline:** mixed model of CDR-SB over time, random intercept and slope per person; does the yearly slope depend "
+       "on stage?\n"
+       "- **Subtype rows:** likelihood-ratio tests of what first-visit subtype adds once stage is in the model. "
+       "Age by subtype (Kruskal-Wallis, all-visit subtype) is a confound check.\n\n"
+       "The conversion curves show A+ people for train and validation, and all MCI people for the amyloid-negative group. "
+       "The training subjects also shaped the fitted curves; validation is the cleaner test. p-values are not corrected "
+       "for the number of rows.")
+    code('''
+import statsmodels.formula.api as smf
+from scipy.stats import chi2 as chi2_dist, kruskal
+from statsmodels.duration.hazard_regression import PHReg
+
+
+def first_visit(p):
+    i = [int(np.argmin(np.asarray(p["dt"], float)))]
+    return {k: np.asarray(v)[i] if np.ndim(v) >= 1 and len(v) == len(p["dt"]) else v for k, v in p.items()}
+
+
+# Stage and subtype from the first visit, joined to the clinical columns of the model's own data file.
+parts_ = []
+for split, patients in (("train", t.data.x_train), ("val", t.data.x_val), ("neg", neg_patients)):
+    placed = est.transform([first_visit(p) for p in patients])
+    parts_.append(pd.DataFrame({"id": [str(p["id"]) for p in patients],
+                                "split": [neg_group(p) for p in patients] if split == "neg" else split,
+                                "stage": np.asarray(placed["beta"], float), "subtype1": np.asarray(placed["subtype"], int)}))
+first = pd.concat(parts_).merge(base[["id", "beta", "subtype"]], on="id")
+cohort_stage = first.loc[first["split"].isin(["train", "val"]), "stage"]   # one stage scale for the decline model in every group
+MEASURES = {"FDG": "FDG-PET", "CDRSB": "CDR-SB", "FAQ": "FAQ", "AV45": "amyloid PET (AV45)", "ABETA": "CSF Abeta42", "TAU": "CSF tau"}
+COVARIATES = ["MMSE", "ADAS13", "CDRSB", "AGE", "male", "APOE4"]
+clin = pd.read_csv(t.cfg.data_csv, low_memory=False,
+                   usecols=lambda c: c in {"PTID", "dt", "DX", "PTGENDER", "amyloid", "AGE", "APOE4", "MMSE", "ADAS13", *MEASURES})
+clin["id"] = clin["PTID"].astype(str)
+clin["male"] = (clin["PTGENDER"] == "Male") * 1.0
+for c in {*MEASURES, *COVARIATES, "dt"}:
+    clin[c] = csf(clin[c])
+clin = clin.merge(first, on="id").sort_values(["id", "dt"])
+clin["years"] = clin["dt"] - clin.groupby("id")["dt"].transform("min")
+clin["stage_sd"] = (clin["stage"] - cohort_stage.mean()) / cohort_stage.std()
+person = first.set_index("id")
+for c in {*MEASURES, *COVARIATES}:
+    person[c] = clin[clin[c].notna() & (clin["years"] <= 1)].groupby("id")[c].first()
+person["amyloid"] = clin.groupby("id")["amyloid"].first()
+dx_ = clin[clin["DX"].notna()].groupby("id")
+person["dx1"], person["last"] = dx_["DX"].first(), dx_["years"].last()
+person["converted"] = clin[clin["DX"] == "Dementia"].groupby("id")["years"].min()
+person["event"] = person["converted"].notna().astype(int)
+person["time"] = person["converted"].fillna(person["last"])
+zscore = lambda x: (x - x.mean()) / x.std()
+
+
+def lr_test(big, small, dof):
+    x = 2 * (big.llf - small.llf)
+    return x, float(chi2_dist.sf(x, dof))
+
+
+def cox(d, X):
+    return PHReg(d["time"], X, status=d["event"]).fit()
+
+
+def subtype_dummies(d):
+    return pd.get_dummies(d["subtype1"], prefix="subtype", drop_first=True, dtype=float)
+
+
+def clinical_tests(split):
+    """{test name: (n, effect, p)} for one split."""
+    out, d = {}, person[person["split"] == split]
+    for c, label_ in MEASURES.items():
+        g = d[d[c].notna()]
+        if len(g) > 2:
+            r, p = pearsonr(g["stage"], g[c])
+            out[f"stage vs {label_}"] = (len(g), f"r = {r:+.2f}", p)
+
+    mci = d[(d["dx1"] == "MCI") & (d["time"] > 0)]
+    for name, g in (("stage -> dementia, MCI", mci), ("stage -> dementia, MCI, A+ only", mci[mci["amyloid"] == "A+"])):
+        if not len(g):
+            continue   # no A+ people in the amyloid-negative group
+        m = cox(g, zscore(g[["stage"]]))
+        lo, hi = np.exp(np.asarray(m.conf_int())[0])
+        out[name] = (len(g), f"HR {np.exp(m.params[0]):.2f} per SD [{lo:.2f}, {hi:.2f}], {int(g['event'].sum())} events", m.pvalues[0])
+    g = mci.dropna(subset=COVARIATES)
+    X = zscore(g[COVARIATES])
+    m1 = cox(g, X.assign(stage=zscore(g["stage"])))
+    out["stage -> dementia, beyond MMSE, ADAS13, CDR-SB, age, sex, APOE4"] = (
+        len(g), f"HR {np.exp(m1.params[-1]):.2f} per SD", lr_test(m1, cox(g, X), 1)[1])
+
+    long_ = clin[(clin["split"] == split) & clin["CDRSB"].notna()]
+    long_ = long_[long_.groupby("id")["years"].transform("nunique") > 1]
+    fit = lambda f: smf.mixedlm(f, long_, groups=long_["id"], re_formula="~years").fit(reml=False, method=["lbfgs", "powell"])
+    sub_ = " + C(subtype1)" if Z > 1 else ""
+    m0, m1 = fit("CDRSB ~ years + stage_sd" + sub_), fit("CDRSB ~ years * stage_sd" + sub_)
+    ok = m0.converged and m1.converged
+    out["stage -> faster CDR-SB decline"] = (long_["id"].nunique(), f"{m1.params['years:stage_sd']:+.2f} points/y per SD",
+                                             lr_test(m1, m0, 1)[1] if ok else np.nan)
+    if Z > 1:
+        D = subtype_dummies(mci)
+        x, p = lr_test(cox(mci, D.assign(stage=zscore(mci["stage"]))), cox(mci, zscore(mci[["stage"]])), D.shape[1])
+        out["SUBTYPE -> dementia, beyond stage"] = (len(mci), f"chi2 = {x:.1f}, dof {D.shape[1]}", p)
+        m2 = fit("CDRSB ~ years * stage_sd + years * C(subtype1)")
+        dof = long_["subtype1"].nunique() - 1
+        x, p = lr_test(m2, m1, dof)
+        out["SUBTYPE -> CDR-SB decline, beyond stage"] = (long_["id"].nunique(), f"chi2 = {x:.1f}, dof {dof}",
+                                                          p if ok and m2.converged else np.nan)
+        same = lambda a, b: np.mean(a == b)
+        out["SUBTYPE: first visit agrees with all visits"] = (
+            len(d), f"{same(d['subtype1'], d['subtype']):.0%}", perm_p(same, d["subtype1"], d["subtype"]))
+        groups_ = [g_["AGE"].dropna() for _, g_ in d.groupby("subtype")]
+        h, p = kruskal(*groups_)
+        out["age differs by SUBTYPE"] = (len(d), "medians " + ", ".join(f"{g_.median():.0f}" for g_ in groups_), p)
+    return out
+
+
+tests = {split: clinical_tests(split) for split in SPLITS}
+clin_table = pd.DataFrame({(SPLIT_NAME[split], col): {k: v[i] for k, v in res.items()}
+                           for split, res in tests.items() for i, col in enumerate(("n", "effect", "p"))}).reindex(list(tests["train"]))
+with pd.option_context("display.max_colwidth", None):
+    display(formatted(clin_table, {(SPLIT_NAME[split], c): f for split in tests
+                                   for c, f in (("n", "{:.0f}"), ("effect", "{}"), ("p", "{:.2g}"))}))
+
+
+def kaplan_meier(time, event):
+    """Times and the share still free of dementia."""
+    ts = np.unique(time[event == 1])
+    surv = np.cumprod([1 - ((time == u) & (event == 1)).sum() / (time >= u).sum() for u in ts])
+    return np.r_[0, ts, time.max()], np.r_[1, surv, surv[-1] if len(surv) else 1]
+
+
+fig, axes = plt.subplots(len(SPLITS), 4, figsize=(19, 4.2 * len(SPLITS)))
+for i, split in enumerate(SPLITS):
+    d, res = person[person["split"] == split], tests[split]
+    for ax, c in zip(axes[i], ("FDG", "CDRSB")):
+        g = d[d[c].notna()]
+        for k in range(Z):
+            gk = g[g["subtype"] == k]
+            ax.scatter(gk["stage"], gk[c], s=14, alpha=0.6, color=colors[k], label=f"subtype {k + 1}", linewidths=0)
+        xs = np.array([g["stage"].min(), g["stage"].max()])
+        ax.plot(xs, np.polyval(np.polyfit(g["stage"], g[c], 1), xs), color="k", lw=1.5)
+        n_, eff, p = res[f"stage vs {MEASURES[c]}"]
+        ax.set(title=f"{SPLIT_NAME[split]}: {MEASURES[c]}\\n{eff}, {p_text(p)} (n={n_})", xlabel="first-visit stage (years)",
+               ylabel=MEASURES[c])
+    g = d[(d["dx1"] == "MCI") & (d["time"] > 0) & (d["amyloid"] == ("A-" if split == "neg" else "A+"))]
+    third = pd.qcut(g["stage"], 3, labels=False)
+    for q_, (name, c_) in enumerate((("earliest third", "#9ecae1"), ("middle third", "#4292c6"), ("latest third", "#08306b"))):
+        gq = g[third == q_]
+        tm, sv_ = kaplan_meier(gq["time"].to_numpy(float), gq["event"].to_numpy(int))
+        axes[i, 2].step(tm, 100 * sv_, where="post", color=c_, lw=2, label=f"{name} of stage (n={len(gq)})")
+    n_, eff, p = res["stage -> dementia, MCI" + ("" if split == "neg" else ", A+ only")]
+    axes[i, 2].set(title=f"{SPLIT_NAME[split]}: MCI to dementia" + (", A+ only" if split != "neg" else "") + f"\\n{eff.split(',')[0].split(' [')[0]}, {p_text(p)} (n={n_})",
+                   xlabel="years since first visit", ylabel="% without dementia", ylim=(0, 102))
+    axes[i, 2].legend(fontsize=8)
+    ax = axes[i, 3]
+    sns.boxplot(data=d, x="subtype", y="AGE", order=range(Z), hue="subtype", hue_order=range(Z), palette=colors, ax=ax,
+                legend=False, fliersize=2, boxprops={"alpha": 0.6})
+    ax.set_xticks(range(Z), [f"subtype {k + 1}" for k in range(Z)])
+    ax.set(title=f"{SPLIT_NAME[split]}: age by subtype" + (f"\\nKruskal-Wallis {p_text(res['age differs by SUBTYPE'][2])}" if Z > 1 else ""),
+           xlabel="", ylabel="age at baseline (years)")
+for col in range(4):
+    if col != 2:
+        lo = min(ax.get_ylim()[0] for ax in axes[:, col]); hi = max(ax.get_ylim()[1] for ax in axes[:, col])
+        for ax in axes[:, col]:
+            ax.set_ylim(lo, hi)
 axes[0, 0].legend(fontsize=8)
 for ax in axes.ravel():
     ax.grid(True, alpha=0.3)
 plt.tight_layout()
 plt.show()
-
-rows = []
-for split in ("train", "val"):
-    for k in list(range(Z)) + [None]:
-        v = VM[(VM.split == split) & np.isfinite(VM.PTAU_num) & ((VM.subtype == k) if k is not None else True)]
-        if len(v) > 2:
-            rows.append({"split": split, "subtype": "all" if k is None else k + 1, "n visits": len(v),
-                         "spearman(time, pTau)": spearmanr(v.time, v.PTAU_num).correlation})
-display(pd.DataFrame(rows).round(3))
 ''')
-    md("## Subtype associations\n\nLatest-visit DX, baseline DX, APOE4 and amyloid label against subtype, for train and "
-       "holdout. External checks only: none of these were used to fit or select.")
+    md("### Amyloid-negative people without impairment (CN and SMC)\n\n"
+       "Kept apart from every group above. Same Pearson correlations: pTau against beta as in the pTau figure, the rest "
+       "against first-visit stage. These people vary little in stage and severity, so a weak r says little here.")
     code('''
-first_valid = lambda s: s.dropna().iloc[0] if s.notna().any() else np.nan
-per = VM.sort_values("time").groupby(["split", "id"]).agg(
-    subtype=("subtype", "first"), latest_dx=("DX", lambda s: s.dropna().iloc[-1] if s.notna().any() else np.nan),
-    dx_bl=("DX_bl", first_valid), APOE4=("APOE4", first_valid), amyloid=("amyloid", first_valid)).reset_index()
-per["APOE4"] = pd.to_numeric(per["APOE4"], errors="coerce")
-sub_names = [f"subtype {k + 1}" for k in range(Z)]
-per["subtype_name"] = per.subtype.map(lambda k: f"subtype {k + 1}")
-
-
-def heat(ct, title, ax, pct=False):
-    sns.heatmap(ct, ax=ax, annot=True, fmt=".1f" if pct else "d", cmap="YlOrRd" if pct else "Blues",
-                vmin=0 if pct else None, vmax=100 if pct else None, linewidths=0.5, linecolor="white")
-    ax.set_title(title, fontsize=10)
-    ax.set_yticklabels(ax.get_yticklabels(), rotation=0)
-
-
-def chi2_text(ct):
-    ct = ct.loc[ct.sum(axis=1) > 0, ct.sum(axis=0) > 0]
-    if ct.shape[0] < 2 or ct.shape[1] < 2:
-        return "n/a"
-    chi2, pval, dof, _ = chi2_contingency(ct)
-    return f"chi2={chi2:.1f}, dof={dof}, p={pval:.3g}"
-
-
-for split in ("train", "val"):
-    p = per[per.split == split]
-    cts = {
-        "latest DX": pd.crosstab(p.latest_dx, p.subtype_name).reindex(index=["CN", "MCI", "Dementia"], columns=sub_names, fill_value=0),
-        "DX_bl": pd.crosstab(p.dx_bl, p.subtype_name).reindex(columns=sub_names, fill_value=0),
-        "APOE4 alleles": pd.crosstab(p.APOE4.dropna().astype(int), p.loc[p.APOE4.notna(), "subtype_name"]).reindex(columns=sub_names, fill_value=0),
-        "amyloid": pd.crosstab(p.amyloid, p.subtype_name).reindex(columns=sub_names, fill_value=0),
-    }
-    for name, ct in cts.items():
-        print(f"{split:5s} {name:13s} {chi2_text(ct)}")
-    dxm = p.dropna(subset=["latest_dx"])
-    if Z > 1 and len(dxm):
-        print(f"{split:5s} AMI(subtype, latest DX) = {adjusted_mutual_info_score(dxm.latest_dx, dxm.subtype):.4f}")
-    fig, axes = plt.subplots(1, 5, figsize=(22, 3.6))
-    heat(cts["latest DX"], f"{split}: latest DX (counts)", axes[0])
-    heat(cts["DX_bl"], f"{split}: DX_bl (counts)", axes[1])
-    heat(cts["APOE4 alleles"], f"{split}: APOE4 (counts)", axes[2])
-    apoe_pct = (100 * cts["APOE4 alleles"].div(cts["APOE4 alleles"].sum(axis=1).replace(0, np.nan), axis=0)).fillna(0)
-    heat(apoe_pct, f"{split}: APOE4 (row %)", axes[3], pct=True)
-    heat(cts["amyloid"], f"{split}: amyloid (counts)", axes[4])
-    plt.tight_layout()
-    plt.show()
-''')
-    code('''
-SPLIT = "both"   # "train", "val", or "both"
-
-p = per.dropna(subset=["APOE4"]).copy()
-p["APOE"] = np.where(p["APOE4"] >= 1, "1+", "0")
-splits = ("train", "val") if SPLIT == "both" else (SPLIT,)
-if set(splits) - {"train", "val"}:
-    raise ValueError("SPLIT must be 'train', 'val', or 'both'")
-
-fig, axes = plt.subplots(len(splits), 2, figsize=(9, 3.2 * len(splits)), squeeze=False)
-for i, split in enumerate(splits):
-    g = p[p.split == split]
-    ct = pd.crosstab(g.APOE, g.subtype_name).reindex(index=["0", "1+"], columns=sub_names, fill_value=0)
-    pct = (100 * ct.div(ct.sum(axis=0).replace(0, np.nan), axis=1)).fillna(0)
-    print(f"{split:5s} APOE 0 vs 1+  {chi2_text(ct)}  n={len(g)}")
-    heat(ct, f"{split}: APOE (counts)", axes[i, 0])
-    heat(pct, f"{split}: APOE (% within subtype)", axes[i, 1], pct=True)
-plt.tight_layout()
-plt.show()
-''')
-    code('''
-SPLIT = "both"   # "train", "val", or "both"
-
-dx_order = ["CN", "SMC", "EMCI", "LMCI", "MCI", "AD", "Dementia"]
-d = subjects.dropna(subset=["DX_bl", "beta"]).copy()
-d["DX_bl"] = d["DX_bl"].astype(str)
-splits = ("train", "val") if SPLIT == "both" else (SPLIT,)
-if set(splits) - {"train", "val"}:
-    raise ValueError("SPLIT must be 'train', 'val', or 'both'")
-
-fig, axes = plt.subplots(1, len(splits), figsize=(5.5 * len(splits), 4.2), sharey=True, squeeze=False)
-for ax, split in zip(axes[0], splits):
-    g = d[d.split == split]
-    present = [c for c in dx_order if c in set(g.DX_bl)]
-    present += [c for c in sorted(g.DX_bl.unique()) if c not in present]
-    sns.violinplot(data=g, x="DX_bl", y="beta", order=present, ax=ax, inner="box", cut=0, color="#4C72B0")
-    sns.stripplot(data=g, x="DX_bl", y="beta", order=present, ax=ax, color="k", size=2, alpha=0.25, jitter=0.25)
-    counts = g.DX_bl.value_counts()
-    ax.set_xticks(range(len(present)))
-    ax.set_xticklabels([f"{c}\\n(n={int(counts.get(c, 0))})" for c in present])
-    ax.set(title=split, xlabel="DX_bl", ylabel="beta (years)")
-    ax.grid(True, axis="y", alpha=0.3)
-plt.tight_layout()
-plt.show()
-
-dx_rank = {"CN": 0, "SMC": 1, "EMCI": 2, "LMCI": 3, "MCI": 4, "AD": 5, "Dementia": 6}
-
-for split in splits:
-    g = d[d.split == split]
-    x = g["DX_bl"].map(dx_rank)
-    ok = x.notna() & np.isfinite(g["beta"])
-    n_drop = int((~ok).sum())
-    x, y = x[ok].to_numpy(float), g.loc[ok, "beta"].to_numpy(float)
-    if np.unique(x).size < 2:
-        print(f"{split}: not enough DX_bl levels")
-        continue
-    kt, sp = kendalltau(x, y), spearmanr(x, y)
-    extra = f", dropped {n_drop} unlabeled" if n_drop else ""
-    print(f"{split}: n={len(x)}{extra}  Kendall tau-b={kt.correlation:.3f} (p={kt.pvalue:.3g})  "
-          f"Spearman rho={sp.correlation:.3f} (p={sp.pvalue:.3g})")
+cu = person[person["split"] == "neg_cu"].join(base[base.split == "neg_cu"].set_index("id")["PTAU_bl_num"])
+cu_rows = {}
+for name, x, y in [("beta vs CSF pTau", "beta", "PTAU_bl_num")] + [(f"stage vs {v}", "stage", k) for k, v in MEASURES.items()]:
+    g = cu[np.isfinite(cu[y])]
+    r, p = pearsonr(g[x], g[y]) if len(g) > 2 and g[y].nunique() > 1 else (np.nan, np.nan)
+    cu_rows[name] = {"n": len(g), "r": r, "p": p}
+print(f"{SPLIT_NAME['neg_cu']}: {len(cu)} people")
+display(formatted(pd.DataFrame(cu_rows).T, {"n": "{:.0f}", "r": "{:+.2f}", "p": "{:.2g}"}))
 ''')
 elif DS == "PPMI":
     md("## Staging: NSD and Hoehn & Yahr vs disease time\n\n"
@@ -1071,8 +1287,8 @@ for split in ("train", "val"):
     for ax_i, col in enumerate(("TD/PIGD", "genetic subgroup", "carrier")):
         d = p.dropna(subset=[col])
         ct = pd.crosstab(d[col], d.subtype_name).reindex(columns=sub_names, fill_value=0)
-        ami = adjusted_mutual_info_score(d[col], d.subtype) if Z > 1 and len(d) else np.nan
-        print(f"{split:5s} {col:16s} n={len(d):3d}  AMI={ami:.4f}  {chi2_text(ct)}")
+        ami, ami_p = ami_test(d[col], d.subtype)
+        print(f"{split:5s} {col:16s} n={len(d):3d}  AMI={ami:.4f} (perm p={ami_p:.3g})  {chi2_text(ct)}")
         heat(ct, f"{split}: {col} (counts)", axes[ax_i])
         if col == "genetic subgroup":
             pct = (100 * ct.div(ct.sum(axis=1).replace(0, np.nan), axis=0)).fillna(0)
@@ -1344,8 +1560,8 @@ for split in ("train", "val"):
         ct = pd.crosstab(d[col], d.subtype_name).reindex(columns=sub_names, fill_value=0)
         if col == "baseline NSD":
             ct = ct.reindex([c for c in NSD_ORDER if c in ct.index])
-        ami = adjusted_mutual_info_score(d[col], d.subtype) if Z > 1 and len(d) else np.nan
-        print(f"{split:5s} {col:13s} n={len(d):3d}  AMI={ami:.4f}  {chi2_text(ct)}")
+        ami, ami_p = ami_test(d[col], d.subtype)
+        print(f"{split:5s} {col:13s} n={len(d):3d}  AMI={ami:.4f} (perm p={ami_p:.3g})  {chi2_text(ct)}")
         heat(ct, f"{split}: {col} (counts)", ax)
     plt.tight_layout()
     plt.show()
@@ -1518,8 +1734,8 @@ for split in ("train", "val"):
     for ax_i, col in enumerate(cols):
         d = p.dropna(subset=[col])
         ct = pd.crosstab(d[col], d.subtype_name).reindex(columns=sub_names, fill_value=0)
-        ami = adjusted_mutual_info_score(d[col], d.subtype) if Z > 1 and len(d) else np.nan
-        print(f"{split:5s} {col:8s} n={len(d):3d}  AMI={ami:.4f}  {chi2_text(ct)}")
+        ami, ami_p = ami_test(d[col], d.subtype)
+        print(f"{split:5s} {col:8s} n={len(d):3d}  AMI={ami:.4f} (perm p={ami_p:.3g})  {chi2_text(ct)}")
         heat(ct, f"{split}: {col} (counts)", axes[2 * ax_i])
         pct = (100 * ct.div(ct.sum(axis=1).replace(0, np.nan), axis=0)).fillna(0)
         heat(pct, f"{split}: {col} (row %)", axes[2 * ax_i + 1], pct=True)

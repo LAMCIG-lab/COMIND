@@ -5,10 +5,11 @@
 # the starting scalar_K differ (see NOTES.md):
 #   f_zb(t) = f_zb phi((t - o_zb) / w) / m(w), triweight phi, w = t_max sigma / (1 - sigma), t_max = 40.
 #   gate_sigma searched (log 0.01-0.95: w = 0.4 y .. 760 y); centres o_zb fitted with f
-#   (ridge lambda_offset = 1 toward o = w, bounds +-t_max); gate_scope all: clinical scores pulsed too;
+#   (ridge lambda_offset = 1 toward their start, bounds 0 to t_max); gate_scope all: clinical scores pulsed too;
 #   kappa free per region on every node.
 #   Start: dense ungated init (k-means f + small random f); pulse_start onset: centres start at
-#   o = min(w, t_max), so each pulse lies wholly on the timeline and g(0) = 0; the starting scalar_K
+#   o = min(w, t_max / 2), so a pulse up to w = 20 y lies wholly on the timeline with g(0) = 0 (a wider one is
+#   centred on it); the starting scalar_K
 #   (init_scalar_k_cap, start = min(scalar_K_center, cap)) and scalar_K_center are searched instead of fixed.
 # On LONI (SGE):
 #   export COMIND_DATA=/ifs/loni/faculty/thompson/four_d/dsemchin/data
@@ -44,7 +45,7 @@ estimator:
   gate_kind: pulse
   gate_scope: all
   lambda_offset: 1.0
-  pulse_start: onset   # centres start at (and the ridge pulls to) o = min(w, 40): g(0) = 0
+  pulse_start: onset   # centres start at (and the ridge pulls to) o = min(w, 20)
 n_init: 2
 objective: cv_lse
 cv_folds: 3

@@ -971,6 +971,192 @@ def fit_theta_cluster_pulse_jax(
     return [F_fit[z].copy() for z in range(Z)], O_fit
 
 
+def fit_theta_cluster_pulse_shape_jax(
+    X_obs: np.ndarray,
+    dt_obs: np.ndarray,
+    ids: np.ndarray,
+    K: np.ndarray,
+    t_span: np.ndarray,
+    *,
+    cluster_f: list,
+    offsets: np.ndarray,
+    log_w: np.ndarray,
+    scope_index: np.ndarray,
+    gate,
+    assignments: np.ndarray,
+    s: np.ndarray,
+    scalar_K: float,
+    lambda_f: float,
+    lambda_offset: float,
+    shift: float,
+    onset_bounds: Tuple[float, float],
+    log_w_bounds: Tuple[float, float],
+    t_ref: float,
+    beta_pred: np.ndarray,
+    forcing_rms: bool = False,
+    kappa: np.ndarray = None,
+    strict_tol: bool = False,
+    ftol: Optional[float] = None,
+    obs_weight: np.ndarray = None,
+    packed: Optional[tuple] = None,
+    info: Optional[dict] = None,
+    f_mask: Optional[np.ndarray] = None,
+) -> Tuple[List[np.ndarray], np.ndarray, np.ndarray]:
+    """
+    Fit the pulse magnitudes, centres and half-widths of every subtype jointly
+    (``jax_core.cluster_loss_pulse_shape``).
+
+    Parameters
+    ----------
+    offsets : np.ndarray
+        Current pulse centres, shape (Z, B), the initial guess.
+    log_w : np.ndarray
+        Current fitted log half-widths, one per scope entry (``utils.pulse_scope_index``).
+    scope_index : np.ndarray
+        (Z, B) int: the entry of ``log_w`` each pulse uses.
+    shift : float
+        Ridge centre in units of the pulse's own width: the centre is
+        ``onset + shift * w`` and the ridge is ``0.5 * lambda_offset * sum(onset**2)``
+        (1 = ``pulse_start="width"``, 0 = ``"peak"``).
+    onset_bounds : (float, float)
+        Bounds of ``onset = centre - shift * w`` for the free pulses, years.
+    log_w_bounds : (float, float)
+        Bounds of the fitted log half-widths.
+    t_ref : float
+        Reference timescale T of the normalization ``m(w)`` (t_max).
+    Other parameters as in ``fit_theta_cluster_pulse_jax``.
+
+    Returns
+    -------
+    cluster_f : list of np.ndarray
+    offsets : np.ndarray
+        Fitted centres, shape (Z, B).
+    log_w : np.ndarray
+        Fitted log half-widths, shape of the input ``log_w``.
+
+    Notes
+    -----
+    Free entries: f_zb >= 0 where ``f_mask`` allows; the onset of every gated node
+    whose f is free (others are held at onset 0); and every log-width that some
+    free pulse of a non-empty subtype uses. Empty subtypes keep their input f and
+    centres exactly; their own widths (per-subtype scopes) are held.
+    """
+    n_biomarkers = X_obs.shape[1]
+    n_patients = len(assignments)
+    data, meta = _get_packed(packed, X_obs, obs_weight, dt_obs, ids, None, n_patients)
+    P = meta["P"]
+    h, n_steps = _grid(t_span)
+    G = jc.to_jax_gate(gate)
+    if G is None or int(G.code) != jc.GATE_CODES["pulse"]:
+        raise ValueError("fit_theta_cluster_pulse_shape_jax needs a pulse gate")
+
+    F0 = _stack_f(cluster_f)
+    Z = F0.shape[0]
+    idx = np.asarray(scope_index, dtype=int)
+    if idx.shape != (Z, n_biomarkers):
+        raise ValueError(f"scope_index must have shape ({Z}, {n_biomarkers}), got {idx.shape}")
+    LW0 = np.array(log_w, dtype=float).ravel()
+    n_w = LW0.size
+    if idx.min() < 0 or idx.max() >= n_w:
+        raise ValueError(f"scope_index entries must lie in [0, {n_w})")
+    O0 = np.array(offsets, dtype=float).reshape(Z, n_biomarkers)
+    assignments = np.asarray(assignments)
+    empty = np.array([not np.any(assignments == z) for z in range(Z)])
+    free_b = (np.ones(n_biomarkers, dtype=bool) if f_mask is None
+              else np.asarray(f_mask, dtype=bool).ravel())
+    if free_b.shape != (n_biomarkers,):
+        raise ValueError(f"f_mask must have shape ({n_biomarkers},), got {free_b.shape}")
+    gated = np.asarray(gate.mask, dtype=float).ravel() > 0
+    free_o = free_b & gated
+    if f_mask is not None:
+        F0 = F0.copy()
+        F0[np.ix_(~empty, ~free_b)] = 0.0
+    shift = float(shift)
+    wlo, whi = (float(v) for v in log_w_bounds)
+    free_pulse = (~empty)[:, None] & free_o[None, :]
+    free_w = np.bincount(idx[free_pulse], minlength=n_w) > 0
+    LW0 = np.where(free_w, np.clip(LW0, wlo, whi), LW0)
+    On0 = O0 - shift * np.exp(LW0[idx])
+    On0[np.ix_(~empty, ~free_o)] = 0.0
+    lo, hi = (float(v) for v in onset_bounds)
+    On0[~empty] = np.clip(On0[~empty], lo, hi)
+
+    bounds_f, bounds_o = [], []
+    for z in range(Z):
+        if empty[z]:
+            bounds_f.extend((float(v), float(v)) for v in F0[z])
+            bounds_o.extend((float(v), float(v)) for v in On0[z])
+        else:
+            bounds_f.extend((0.0, np.inf) if fb else (0.0, 0.0) for fb in free_b)
+            bounds_o.extend((lo, hi) if fo else (0.0, 0.0) for fo in free_o)
+    bounds_w = [(wlo, whi) if fw else (float(v), float(v)) for fw, v in zip(free_w, LW0)]
+
+    if kappa is None:
+        kappa = np.zeros(n_biomarkers)
+    s_j = jc.f64(np.ravel(s))
+    kappa_j = jc.f64(np.ravel(kappa))
+    scalar_K_j = jc.f64(scalar_K)
+    beta_full = jc.pad_beta(beta_pred, P)
+    assign_full = jc.pad_assignments(assignments, P)
+    K_j = jc.f64(K)
+    hyp = jc.make_hyp(lambda_f=lambda_f, lambda_offset=lambda_offset)
+    # Widths, norms and centres are replaced inside the loss; fixed shapes keep one trace.
+    G = G._replace(tau=jc.f64(np.ones((Z, n_biomarkers))), norm=jc.f64(np.ones((Z, n_biomarkers))),
+                   offsets=jc.f64(np.zeros((Z, n_biomarkers))))
+    T_j, shift_j = jc.f64(t_ref), jc.f64(shift)
+    rms_j = jc.f64(1.0 if forcing_rms else 0.0)
+    n_f = Z * n_biomarkers
+    flat_idx = idx.ravel()
+    guard = _Guard("fit_theta_cluster_pulse_shape_jax")
+
+    def objective(params):
+        lw = params[2 * n_f:]
+        loss, (gF, gOn, gLW) = jc._cluster_pulse_shape_vg(
+            jc.f64(params[:n_f].reshape(Z, n_biomarkers)),
+            jc.f64(params[n_f:2 * n_f].reshape(Z, n_biomarkers)),
+            jc.f64(lw[idx]),
+            s_j,
+            kappa_j,
+            scalar_K_j,
+            beta_full,
+            assign_full,
+            data,
+            K_j,
+            hyp,
+            h,
+            n_steps=n_steps,
+            gate=G,
+            T=T_j,
+            shift=shift_j,
+            rms=rms_j,
+        )
+        g_w = np.bincount(flat_idx, weights=np.asarray(gLW, dtype=np.float64).ravel(), minlength=n_w)
+        grad = np.concatenate([np.asarray(gF, dtype=np.float64).ravel(),
+                               np.asarray(gOn, dtype=np.float64).ravel(), g_w])
+        return guard.check(float(loss), grad)
+
+    result = minimize(
+        objective,
+        x0=np.concatenate([F0.ravel(), On0.ravel(), LW0]),
+        method="L-BFGS-B",
+        jac=True,
+        bounds=bounds_f + bounds_o + bounds_w,
+        options=_lbfgs_options(strict_tol, ftol=ftol),
+    )
+
+    x = np.asarray(result.x, dtype=float)
+    F_fit = x[:n_f].reshape(Z, n_biomarkers).copy()
+    On_fit = x[n_f:2 * n_f].reshape(Z, n_biomarkers)
+    LW_fit = np.where(free_w, x[2 * n_f:], LW0)
+    O_fit = On_fit + shift * np.exp(LW_fit[idx])
+    F_fit[empty] = F0[empty]
+    O_fit[empty] = O0[empty]
+    if info is not None:
+        info.update(nfev=result.nfev, nit=result.nit, message=str(result.message),
+                    nonfinite=guard.count)
+    return [F_fit[z].copy() for z in range(Z)], O_fit, LW_fit
+
+
 def estimate_beta_jax(
     beta_all: np.ndarray,
     X_obs: np.ndarray,

@@ -27,6 +27,8 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# The model code next to this script, not whichever checkout the environment has installed.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from plot_forcing_brains import parse_name  # noqa: E402
 
 from COMIND_transformer.experiment import results as R  # noqa: E402

@@ -59,6 +59,8 @@ class ExperimentConfig:
     search_space: Dict[str, list] = field(default_factory=lambda: copy.deepcopy(DEFAULT_SEARCH_SPACE))
     n_trials: int = 200
     n_startup_trials: int = 20
+    sampler: str = "tpe"  # or "gp" (Gaussian process; needs torch, conda env comind-optuna)
+    loss_cap: Optional[float] = None  # tell the sampler min(loss, loss_cap); raw loss stays in the trial attributes
     worker_hours: float = 23.5
     seed: int = 75
     save_histories: bool = False
@@ -67,6 +69,8 @@ class ExperimentConfig:
     def __post_init__(self):
         if self.dataset not in DATASETS:
             raise ValueError(f"dataset must be one of {DATASETS}, got {self.dataset!r}")
+        if self.sampler not in ("tpe", "gp"):
+            raise ValueError(f"sampler must be 'tpe' or 'gp', got {self.sampler!r}")
         if self.objective not in OBJECTIVES:
             raise ValueError(f"objective must be one of {OBJECTIVES}, got {self.objective!r}")
         if self.clinical_weight_share is not None and not 0.0 < self.clinical_weight_share < 1.0:

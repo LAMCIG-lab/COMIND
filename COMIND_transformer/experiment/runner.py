@@ -90,10 +90,26 @@ def _with_lock_retry(fn):
             time.sleep(attempt)
 
 
-def open_study(journal: str, name: str, n_startup: int) -> optuna.Study:
+def loss_for_sampler(value: float, cap: Optional[float]) -> float:
+    """``min(value, cap)``, and ``cap`` for a non-finite loss. No cap: ``value`` unchanged."""
+    if cap is None:
+        return float(value)
+    return float(value) if value <= cap else float(cap)  # NaN <= cap is False
+
+
+def make_sampler(kind: str, n_startup: int) -> optuna.samplers.BaseSampler:
+    """The search's sampler. Both pick random settings until ``n_startup`` trials have finished, and
+    both allow for the trials other workers are still running (no seed: each worker draws its own)."""
+    if kind == "gp":
+        import torch  # noqa: F401  (Optuna needs it only after the random start: fail now, not hours in)
+        return optuna.samplers.GPSampler(n_startup_trials=n_startup)
+    return optuna.samplers.TPESampler(multivariate=True, group=True, constant_liar=True,
+                                      n_startup_trials=n_startup)
+
+
+def open_study(journal: str, name: str, n_startup: int, sampler: str = "tpe") -> optuna.Study:
     """Load the study if it exists, else create it; retry while another worker holds the lock."""
-    sampler = optuna.samplers.TPESampler(multivariate=True, group=True, constant_liar=True,
-                                         n_startup_trials=n_startup)
+    sampler = make_sampler(sampler, n_startup)
     for attempt in range(1, JOURNAL_RETRIES + 1):
         try:
             storage = JournalStorage(JournalFileBackend(journal, lock_obj=JournalFileOpenLock(journal)))
@@ -154,6 +170,10 @@ def make_objective(cfg: ExperimentConfig, data: Dataset, base: SubtypingEM, tria
         value = {"cv_lse": attrs.get("cv_lse"), "cv_forecast": attrs.get("cv_forecast"),
                  "cvic": attrs.get("cv_cvic"), "bic": attrs["bic"], "bic_gauss": attrs["bic_gauss"]}[cfg.objective]
         attrs["fit_seconds"] = time.perf_counter() - t0
+        attrs["raw_loss"] = value
+        attrs["sampler"] = cfg.sampler
+        told = loss_for_sampler(value, cfg.loss_cap)  # a few very bad fits would otherwise set the GP's scale
+        attrs["capped"] = cfg.loss_cap is not None and not value <= cfg.loss_cap
         path = os.path.join(trials_dir, f"{trial.number:04d}.npz")
         est.save(path, histories=cfg.save_histories,
                  train_ids=[str(p["id"]) for p in data.x_train],
@@ -165,9 +185,9 @@ def make_objective(cfg: ExperimentConfig, data: Dataset, base: SubtypingEM, tria
             _with_lock_retry(lambda: trial.set_user_attr(key, v))
         print(f"trial {trial.number}: {cfg.objective}={value:.6g} val_lse={attrs['val_lse']:.6g} "
               f"bic={attrs['bic']:.6g} [{attrs['fit_seconds']:.0f}s]", flush=True)
-        if not np.isfinite(value):
+        if not np.isfinite(told):
             raise optuna.TrialPruned(f"non-finite {cfg.objective}")
-        return float(value)
+        return told
 
     return objective
 
@@ -201,7 +221,7 @@ def run_worker(cfg: ExperimentConfig, exp_dir: str, *, config_path: str,
         os.replace(tmp, lam_path)
 
     name = f"{cfg.dataset}_{os.path.basename(os.path.abspath(exp_dir))}_{cfg.arm}_k{cfg.n_subtypes}"
-    study = open_study(os.path.join(out, "journal.log"), name, cfg.n_startup_trials)
+    study = open_study(os.path.join(out, "journal.log"), name, cfg.n_startup_trials, cfg.sampler)
     reap_stale(study)
     objective = make_objective(cfg, data, base, trials_dir)
     budget = cfg.n_trials if n_trials is None else n_trials

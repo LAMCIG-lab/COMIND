@@ -1,0 +1,58 @@
+# ADNI, pulse forcing with the professor's two changes (note of 2026-12-11). Branch shape_fit (code copy
+# /home/dsemchin/COMIND_shape_fit). Pairs with 2026_12_08_ADNI_pulse_free_centres (P), 2026_12_09_ADNI_centre_search (P),
+# 2026_12_03_ADNI_pulse (P) and 2026_12_01_ADNI_gate_params (G0, G1, A, B): same data, seed, folds.
+#   (a) pulse_start width: every centre starts at, and the ridge pulls it to, its own half-width w (no cap at
+#       t_max / 2), so each pulse starts at t = 0 whatever its width; onset o - w bounded to [-40, 40].
+#   (b) pulse_shape: log w fitted with f and the centres (no penalty), one value per scope; gate_sigma is the start.
+# Arms: W = (a) only, sigma searched as before; G = one fitted w (the handoff note's global sigma);
+#       S = one per subtype; R = one per region; SR = one per subtype and region.
+dataset: adni
+data_csv: $COMIND_DATA/adni/yuto_obs_v2/ADNI_longitudinal_yuto_obs_harmonized.csv
+connectome: $COMIND_DATA/iit_connectivity_matrix/connectome_experiment_10_19_2026/K_82_log_knn8_row.csv
+n_subtypes: 3
+data:
+  include_cn_amyloid_pos: true
+  cn_apos_in_main_split: true
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0
+  s_upper: 3.0
+  lambda_jsd: 0.0
+  scalar_K_center: 0.25
+  gate_kind: pulse
+  gate_scope: all
+  lambda_offset: 1.0   # overridden by the search
+  pulse_start: width
+n_init: 2
+objective: cv_lse
+cv_folds: 3
+cvic: true
+polish_f: true
+n_trials: 200
+n_startup_trials: 15
+worker_hours: 71.5
+arms:
+  # (a) only: centres pulled to w, one w per trial from the search (as 2026_12_08 P otherwise)
+  W:
+    estimator: {pulse_shape: fixed}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_kappa: [1.0e-2, 1.0e4, true], lambda_scalar: [1.0e-2, 1.0e3, true], gate_sigma: [1.0e-2, 0.95, true], lambda_offset: [1.0e-3, 1.0, true]}
+  # (a) + (b): w fitted; gate_sigma searched as the start
+  G:
+    estimator: {pulse_shape: global}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_kappa: [1.0e-2, 1.0e4, true], lambda_scalar: [1.0e-2, 1.0e3, true], gate_sigma: [1.0e-2, 0.95, true], lambda_offset: [1.0e-3, 1.0, true]}
+  S:
+    estimator: {pulse_shape: subtype}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_kappa: [1.0e-2, 1.0e4, true], lambda_scalar: [1.0e-2, 1.0e3, true], gate_sigma: [1.0e-2, 0.95, true], lambda_offset: [1.0e-3, 1.0, true]}
+  R:
+    estimator: {pulse_shape: biomarker}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_kappa: [1.0e-2, 1.0e4, true], lambda_scalar: [1.0e-2, 1.0e3, true], gate_sigma: [1.0e-2, 0.95, true], lambda_offset: [1.0e-3, 1.0, true]}
+  SR:
+    estimator: {pulse_shape: subtype_biomarker}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_kappa: [1.0e-2, 1.0e4, true], lambda_scalar: [1.0e-2, 1.0e3, true], gate_sigma: [1.0e-2, 0.95, true], lambda_offset: [1.0e-3, 1.0, true]}
