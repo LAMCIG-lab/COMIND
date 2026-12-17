@@ -58,11 +58,15 @@ from .utils import (
     GATE_KINDS,
     GATE_SCOPES,
     PULSE_MIN_STEPS,
+    PULSE_SHAPES,
     PULSE_STARTS,
+    PULSE_FIT_SIGMA_BOUNDS,
     gate_for_subtype,
     gate_integral,
     make_gate_spec,
     pulse_norm,
+    pulse_norm_array,
+    pulse_scope_index,
     pulse_width,
     snap_gate_tau,
     ensure_2d_cog,
@@ -317,6 +321,28 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
     wider one is centred on it (flat as ``w`` grows), so ``f_zb`` is the mean
     forcing over ``[0, t_max]`` at every width. Centres are bounded to
     ``[0, t_max]`` with ``"onset"`` and ``[-t_max, t_max]`` with ``"peak"``.
+    ``"width"`` ``o_0 = w`` with no cap: every pulse, whatever its width, starts
+    at t = 0 and the ridge pulls its centre back to its own w; the onset
+    ``o - w`` is bounded to ``[-t_max, t_max]``.
+
+    ``pulse_shape`` (default ``"fixed"``: one w from ``gate_sigma``) fits the
+    half-widths with f and the centres in the cluster step, as ``log w`` with no
+    penalty: one w for every pulse (``"global"``), per subtype (``"subtype"``),
+    per biomarker (``"biomarker"``) or per pulse (``"subtype_biomarker"``).
+    ``gate_sigma`` is then the start, and sigma is kept in
+    ``PULSE_FIT_SIGMA_BOUNDS`` (``w = t_max sigma / (1 - sigma)``). Needs
+    ``pulse_start`` "peak" or "width" (the ridge pulls the centre to
+    ``0`` or to the pulse's current w). Fitted values: ``pulse_log_w_`` (one per
+    scope entry) and ``pulse_widths_`` (Z, B).
+
+    ``pulse_search_step`` (years; default None = off) adds a search before the
+    cluster step: every region tries the start centres 0, step, ..., ``t_max``
+    (``pulse_search.py``), and the result is kept only if the full loss goes
+    down. All start centres are tried in the first 10 EM iterations and every
+    third one after; in between only the current centres are refined.
+    ``pulse_search_jumps_`` records how many centres moved by more than 2 years
+    per iteration. Use it with ``estep_mode="joint_grid"``, so that the patients'
+    disease times are searched too.
 
     ``gate_scope``: nodes the gate acts on, ``"connected"`` (default, as above)
     or ``"all"`` (clinical scores and other disconnected nodes too).
@@ -406,6 +432,9 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         gate_scope: str = "connected",
         lambda_offset: float = 1.0,
         pulse_start: str = "peak",
+        pulse_search_step: float = None,
+        pulse_shape: str = "fixed",
+        forcing_penalty: str = "mean",
     ):
         self.max_iter = max_iter
         self.t_max = t_max
@@ -518,6 +547,13 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         self.gate_scope = gate_scope
         self.lambda_offset = lambda_offset
         self.pulse_start = pulse_start
+        # Years between the start centres every region tries (pulse_search.py); None = no search.
+        self.pulse_search_step = pulse_search_step
+        # "fixed": one half-width from gate_sigma; otherwise log w is fitted per scope (PULSE_SHAPES).
+        self.pulse_shape = pulse_shape
+        # "mean": lambda_f * sum(f) (the dose); "rms": lambda_f * sum(f * RMS of the pulse over [0, t_max]),
+        # >= the dose, so tall narrow pulses cost more (fitted pulse_shape only).
+        self.forcing_penalty = forcing_penalty
         self._validate_backend()
 
     def _validate_backend(self):
@@ -584,6 +620,27 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 raise ValueError(f"lambda_offset must be >= 0, got {self.lambda_offset!r}")
             if getattr(self, "pulse_start", "peak") not in PULSE_STARTS:
                 raise ValueError(f"pulse_start must be one of {PULSE_STARTS}, got {self.pulse_start!r}")
+            search = getattr(self, "pulse_search_step", None)
+            if search is not None and not 0.0 < float(search) <= float(self.t_max):
+                raise ValueError(f"pulse_search_step must lie in (0, t_max] or be None, got {search!r}")
+            shape = getattr(self, "pulse_shape", "fixed")
+            if shape not in PULSE_SHAPES:
+                raise ValueError(f"pulse_shape must be one of {PULSE_SHAPES}, got {shape!r}")
+            if shape != "fixed":
+                if getattr(self, "pulse_start", "peak") not in ("peak", "width"):
+                    raise ValueError("a fitted pulse_shape needs pulse_start 'peak' or 'width', "
+                                     f"got {self.pulse_start!r}")
+                if search is not None:
+                    raise ValueError("pulse_search_step is not implemented for a fitted pulse_shape")
+                lo, hi = (pulse_width(v, float(self.t_max)) for v in PULSE_FIT_SIGMA_BOUNDS)
+                if not lo <= w <= hi:
+                    raise ValueError(f"gate_sigma must lie in {PULSE_FIT_SIGMA_BOUNDS} with a fitted "
+                                     f"pulse_shape, got {sigma!r}")
+        penalty = getattr(self, "forcing_penalty", "mean")
+        if penalty not in ("mean", "rms"):
+            raise ValueError(f"forcing_penalty must be 'mean' or 'rms', got {penalty!r}")
+        if penalty == "rms" and (gate_kind != "pulse" or getattr(self, "pulse_shape", "fixed") == "fixed"):
+            raise ValueError("forcing_penalty 'rms' needs gate_kind 'pulse' with a fitted pulse_shape")
         if int(getattr(self, "n_seeds", 3)) < 1:
             raise ValueError(f"n_seeds must be >= 1, got {self.n_seeds!r}")
         if not float(getattr(self, "seed_dose", 0.05)) > 0:
@@ -650,15 +707,49 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         return conn.astype(float)
 
     def _pulse_offset_center(self) -> float:
-        """Start and ridge centre of the pulse centres (``pulse_start``), years."""
-        if getattr(self, "pulse_start", "peak") == "onset":
+        """Start and ridge centre of the pulse centres (``pulse_start``), years. With a fitted
+        shape this is the start; the ridge then follows each pulse's current w ("width")."""
+        start = getattr(self, "pulse_start", "peak")
+        if start == "onset":
             return float(min(self._gate_tau_eff(), 0.5 * float(self.t_max)))
+        if start == "width":
+            return float(self._gate_tau_eff())
         return 0.0
 
     def _pulse_offset_bounds(self):
-        """Bounds of a fitted pulse centre, years: [0, t_max] ("onset") or [-t_max, t_max] ("peak")."""
-        lo = 0.0 if getattr(self, "pulse_start", "peak") == "onset" else -float(self.t_max)
-        return (lo, float(self.t_max))
+        """Bounds of a fitted pulse centre (fixed shape), years: [0, t_max] ("onset"),
+        [-t_max, t_max] ("peak"), [w - t_max, w + t_max] ("width")."""
+        start = getattr(self, "pulse_start", "peak")
+        T = float(self.t_max)
+        if start == "width":
+            w = float(self._gate_tau_eff())
+            return (w - T, w + T)
+        lo = 0.0 if start == "onset" else -T
+        return (lo, T)
+
+    def _pulse_shape_fitted(self) -> bool:
+        """True when the pulse half-widths are fitted (``pulse_shape`` other than "fixed")."""
+        return self._is_pulse() and getattr(self, "pulse_shape", "fixed") != "fixed"
+
+    def _pulse_scope_index(self) -> np.ndarray:
+        """(Z, B) map from each pulse to its entry of the fitted log-widths."""
+        B = np.asarray(self.K).shape[0]
+        return pulse_scope_index(self.pulse_shape, self.n_subtypes, B)
+
+    def _pulse_log_w_bounds(self):
+        """Bounds of the fitted log half-widths: sigma in ``PULSE_FIT_SIGMA_BOUNDS``, w >= 5 steps."""
+        T = float(self.t_max)
+        t_span = self._fit_t_span()
+        w_min = max(pulse_width(PULSE_FIT_SIGMA_BOUNDS[0], T), PULSE_MIN_STEPS * float(t_span[1] - t_span[0]))
+        return (float(np.log(w_min)), float(np.log(pulse_width(PULSE_FIT_SIGMA_BOUNDS[1], T))))
+
+    def _pulse_shift(self) -> float:
+        """Ridge centre of a pulse in units of its own w: 1 ("width"), 0 ("peak")."""
+        return 1.0 if getattr(self, "pulse_start", "peak") == "width" else 0.0
+
+    def _pulse_widths(self, log_w) -> np.ndarray:
+        """(Z, B) half-widths from the fitted log-widths (one per scope entry)."""
+        return np.exp(np.asarray(log_w, dtype=float).ravel()[self._pulse_scope_index()])
 
     def _pulse_param_adjust(self, cluster_f) -> int:
         """BIC count of the pulse centres: one per gated node with an active f (f_zb >= 0.01)."""
@@ -666,25 +757,55 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             return 0
         gated = self._gate_mask() > 0
         F = np.stack([np.ravel(f) for f in cluster_f])
-        return int(np.sum((F >= 0.01) & gated[None, :]))
+        n_shape = int(self._pulse_scope_index().max()) + 1 if self._pulse_shape_fitted() else 0
+        return int(np.sum((F >= 0.01) & gated[None, :])) + n_shape
 
-    def _gate(self, offsets=None):
+    def _gate(self, offsets=None, log_w=None):
         """
         Forcing gate (``utils.GateSpec``) for every solve; None = constant forcing.
 
         Pulse gates carry the per-subtype centres: ``offsets`` (Z, B) during the
-        EM (``state["pulse_offsets"]``), else the fitted ``pulse_offsets_``.
+        EM (``state["pulse_offsets"]``), else the fitted ``pulse_offsets_``. With a
+        fitted shape they also carry (Z, B) widths from ``log_w`` (EM state) or the
+        fitted ``pulse_log_w_``; before any is known, the start w from ``gate_sigma``.
         """
         kind = getattr(self, "gate_kind", None)
         if kind is None:
             return None
         if kind == "pulse":
-            w = self._gate_tau_eff()
             if offsets is None:
                 offsets = getattr(self, "pulse_offsets_", None)
+            if self._pulse_shape_fitted():
+                if log_w is None:
+                    log_w = getattr(self, "pulse_log_w_", None)
+                if log_w is not None and offsets is not None and np.ndim(offsets) == 2:
+                    W = self._pulse_widths(log_w)
+                    return make_gate_spec(kind, W, self._gate_mask(), offsets=offsets,
+                                          norm=pulse_norm_array(W, float(self.t_max)))
+            w = self._gate_tau_eff()
             return make_gate_spec(kind, w, self._gate_mask(), offsets=offsets,
                                   norm=pulse_norm(w, float(self.t_max)))
         return make_gate_spec(kind, self._gate_tau_eff(), self._gate_mask())
+
+    def _pulse_shape_kwargs(self, state) -> dict:
+        """Arguments of ``fit_theta_cluster_pulse_shape_jax`` besides f, centres and log-widths."""
+        T = float(self.t_max)
+        return dict(
+            scope_index=self._pulse_scope_index(),
+            gate=self._gate_state(state),
+            lambda_offset=float(self.lambda_offset),
+            shift=self._pulse_shift(),
+            onset_bounds=(-T, T),
+            log_w_bounds=self._pulse_log_w_bounds(),
+            t_ref=T,
+            forcing_rms=getattr(self, "forcing_penalty", "mean") == "rms",
+        )
+
+    def _gate_state(self, state):
+        """``_gate`` at the EM state's pulse centres and widths (None = no state)."""
+        if state is None:
+            return self._gate()
+        return self._gate(state.get("pulse_offsets"), state.get("pulse_log_w"))
 
     def _network_kwargs(self, state=None) -> dict:
         """kappa_mode / scalar_K_fixed / kappa_mask / gate for the JAX globals fits."""
@@ -692,7 +813,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             kappa_mode=getattr(self, "kappa_mode", "per_region"),
             scalar_K_fixed=getattr(self, "scalar_K_fixed", None),
             kappa_mask=self._kappa_mask(),
-            gate=self._gate(None if state is None else state.get("pulse_offsets")),
+            gate=self._gate_state(state),
         )
 
     def _conform_network(self, kappa, scalar_K, cluster_f):
@@ -878,6 +999,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         "subtype_prior_", "log_subtype_prior_", "beta_train_", "beta_var_",
         "beta_kde_bandwidth_", "chosen_restart_", "failed_all_restarts_",
         "chosen_initial_f_", "gate_tau_effective_", "pulse_offsets_",
+        "pulse_search_jumps_", "pulse_log_w_", "pulse_widths_",
     )
     _HISTORY_ATTRS = (
         "theta_history", "beta_history", "kappa_history", "assignment_history",
@@ -1929,6 +2051,11 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             np.full((self.n_subtypes, n_biomarkers), self._pulse_offset_center())
             if self._is_pulse() else None
         )
+        # Fitted shape: every log-width starts at log w(gate_sigma).
+        pulse_log_w = (
+            np.full(int(self._pulse_scope_index().max()) + 1, float(np.log(self._gate_tau_eff())))
+            if self._pulse_shape_fitted() else None
+        )
 
         beta = flat["initial_beta"]
         c = self._initial_c(n_biomarkers)
@@ -1943,7 +2070,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             c = -s_clip.copy()
         X_preds = precompute_trajectories(
             cluster_f, self.K, self.t_span, scalar_K, kappa,
-            ode_method=self.ode_method, gate=self._gate(pulse_offsets),
+            ode_method=self.ode_method, gate=self._gate(pulse_offsets, pulse_log_w),
         )
         sse_mat = sse_matrix(
             flat["X_obs"] - c[None, :],
@@ -2005,6 +2132,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             current_scalar_K=scalar_K,
             cluster_f=cluster_f,
             pulse_offsets=pulse_offsets,
+            pulse_log_w=pulse_log_w,
             cluster_cog_a=cluster_cog_a,
             cluster_cog_b=cluster_cog_b,
             assignments=assignments,
@@ -2433,6 +2561,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             estimate_beta_jax,
             fit_theta_cluster_all_jax,
             fit_theta_cluster_pulse_jax,
+            fit_theta_cluster_pulse_shape_jax,
             solve_trajectories_jax,
             update_assignments_hard_jax,
             update_assignments_joint_grid_jax,
@@ -2469,7 +2598,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 obs_weight=flat["obs_weight"],
                 X_preds=globals_trajectories,
                 packed=packed,
-                gate=self._gate(state.get("pulse_offsets")),
+                gate=self._gate_state(state),
             )
             self.assignment_probabilities_ = probs
         elif self.estep_mode == "joint_grid":
@@ -2480,7 +2609,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 obs_weight=flat["obs_weight"],
                 X_preds=globals_trajectories,
                 packed=packed,
-                gate=self._gate(state.get("pulse_offsets")),
+                gate=self._gate_state(state),
             )
             self._apply_beta_start(state, beta_start)
         else:
@@ -2489,7 +2618,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 obs_weight=flat["obs_weight"],
                 X_preds=globals_trajectories,
                 packed=packed,
-                gate=self._gate(state.get("pulse_offsets")),
+                gate=self._gate_state(state),
             )
 
         self._update_cog_regression(state, flat)
@@ -2516,16 +2645,51 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             f_mask=getattr(self, "f_mask", None),
         )
         if self._is_pulse():
-            # Pulse magnitudes and centres are fitted jointly.
-            state["cluster_f"], state["pulse_offsets"] = fit_theta_cluster_pulse_jax(
-                X_obs, dt, ids, self.K, self.t_span,
-                offsets=state["pulse_offsets"],
-                gate=self._gate(state["pulse_offsets"]),
-                lambda_offset=float(self.lambda_offset),
-                offset_bounds=self._pulse_offset_bounds(),
-                offset_center=self._pulse_offset_center(),
-                **cluster_kwargs,
-            )
+            if getattr(self, "pulse_search_step", None) is not None:
+                from .pulse_search import search_pulse_centres, search_starts
+
+                state["cluster_f"], state["pulse_offsets"], n_jumped = search_pulse_centres(
+                    self.K, self.t_span,
+                    starts=search_starts(self.pulse_search_step, self.t_max, loop_iter),
+                    cluster_f=state["cluster_f"],
+                    offsets=state["pulse_offsets"],
+                    gate=self._gate(state["pulse_offsets"]),
+                    assignments=state["assignments"],
+                    s=state["current_s"],
+                    scalar_K=state["current_scalar_K"],
+                    kappa=state["current_kappa"],
+                    beta_pred=state["current_beta"],
+                    lambda_f=self.lambda_f,
+                    lambda_offset=float(self.lambda_offset),
+                    offset_bounds=self._pulse_offset_bounds(),
+                    offset_center=self._pulse_offset_center(),
+                    packed=packed,
+                    f_mask=getattr(self, "f_mask", None),
+                )
+                state.setdefault("pulse_search_jumps", []).append(n_jumped)
+                cluster_kwargs["cluster_f"] = state["cluster_f"]
+            if self._pulse_shape_fitted():
+                # Pulse magnitudes, centres and half-widths are fitted jointly.
+                state["cluster_f"], state["pulse_offsets"], state["pulse_log_w"] = (
+                    fit_theta_cluster_pulse_shape_jax(
+                        X_obs, dt, ids, self.K, self.t_span,
+                        offsets=state["pulse_offsets"],
+                        log_w=state["pulse_log_w"],
+                        **self._pulse_shape_kwargs(state),
+                        **cluster_kwargs,
+                    )
+                )
+            else:
+                # Pulse magnitudes and centres are fitted jointly.
+                state["cluster_f"], state["pulse_offsets"] = fit_theta_cluster_pulse_jax(
+                    X_obs, dt, ids, self.K, self.t_span,
+                    offsets=state["pulse_offsets"],
+                    gate=self._gate(state["pulse_offsets"]),
+                    lambda_offset=float(self.lambda_offset),
+                    offset_bounds=self._pulse_offset_bounds(),
+                    offset_center=self._pulse_offset_center(),
+                    **cluster_kwargs,
+                )
         else:
             state["cluster_f"] = fit_theta_cluster_all_jax(
                 X_obs, dt, ids, self.K, self.t_span, gate=self._gate(), **cluster_kwargs,
@@ -2540,7 +2704,7 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             state["current_scalar_K"],
             self.K,
             self.t_span,
-            gate=self._gate(state.get("pulse_offsets")),
+            gate=self._gate_state(state),
         )
 
         state["current_beta"], lse = estimate_beta_jax(
@@ -2710,6 +2874,11 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             None if state.get("pulse_offsets") is None
             else np.array(state["pulse_offsets"], dtype=float)
         )
+        jumps = state.get("pulse_search_jumps")
+        self.pulse_search_jumps_ = None if jumps is None else np.asarray(jumps, dtype=int)
+        lw = state.get("pulse_log_w")
+        self.pulse_log_w_ = None if lw is None else np.array(lw, dtype=float)
+        self.pulse_widths_ = None if lw is None else self._pulse_widths(lw)
         self.final_scalar_K = state["current_scalar_K"]
         self.final_s = state["current_s"]
         self.final_c = np.copy(state["current_c"])
@@ -2889,7 +3058,11 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         Uses the same ``lambda_f`` and the same shifted observations the last
         f-step used. Updates ``cluster_f`` and recomputes BIC / per-biomarker SSE.
         """
-        from .optimizer_jax import fit_theta_cluster_all_jax, fit_theta_cluster_pulse_jax
+        from .optimizer_jax import (
+            fit_theta_cluster_all_jax,
+            fit_theta_cluster_pulse_jax,
+            fit_theta_cluster_pulse_shape_jax,
+        )
         from . import jax_core as jc
 
         if not hasattr(self, "cluster_f"):
@@ -2931,7 +3104,17 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             info=info,
             f_mask=getattr(self, "f_mask", None),
         )
-        if self._is_pulse():
+        if self._pulse_shape_fitted():
+            # Pulse magnitudes, centres and half-widths are polished together, as in the EM.
+            new_f, self.pulse_offsets_, self.pulse_log_w_ = fit_theta_cluster_pulse_shape_jax(
+                X_obs, flat["dt"], flat["ids"], self.K, self.t_span,
+                offsets=self.pulse_offsets_,
+                log_w=self.pulse_log_w_,
+                **self._pulse_shape_kwargs(None),
+                **cluster_kwargs,
+            )
+            self.pulse_widths_ = self._pulse_widths(self.pulse_log_w_)
+        elif self._is_pulse():
             # Pulse magnitudes and centres are polished together, as in the EM.
             new_f, self.pulse_offsets_ = fit_theta_cluster_pulse_jax(
                 X_obs, flat["dt"], flat["ids"], self.K, self.t_span,
@@ -3050,6 +3233,10 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
                 None if state.get("pulse_offsets") is None
                 else np.copy(state["pulse_offsets"])
             ),
+            pulse_log_w=(
+                None if state.get("pulse_log_w") is None
+                else np.copy(state["pulse_log_w"])
+            ),
             beta=np.copy(state["current_beta"]),
             assignments=np.copy(state["assignments"]),
             cog_a=[np.copy(a) for a in state["cluster_cog_a"]],
@@ -3067,6 +3254,8 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
         state["cluster_f"] = [fc.copy() for fc in ck["cluster_f"]]
         if ck.get("pulse_offsets") is not None:
             state["pulse_offsets"] = np.copy(ck["pulse_offsets"])
+        if ck.get("pulse_log_w") is not None:
+            state["pulse_log_w"] = np.copy(ck["pulse_log_w"])
         state["current_beta"] = np.copy(ck["beta"])
         state["assignments"] = np.copy(ck["assignments"])
         state["cluster_cog_a"] = [np.copy(a) for a in ck["cog_a"]]
@@ -3118,6 +3307,10 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
             pulse_offsets=(
                 np.zeros(0) if state.get("pulse_offsets") is None
                 else np.copy(state["pulse_offsets"])
+            ),
+            pulse_log_w=(
+                np.zeros(0) if state.get("pulse_log_w") is None
+                else np.copy(state["pulse_log_w"])
             ),
             cluster_cog_a=np.array(state["cluster_cog_a"], dtype=float),
             cluster_cog_b=np.array(state["cluster_cog_b"], dtype=float),

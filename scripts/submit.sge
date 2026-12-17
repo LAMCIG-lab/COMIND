@@ -1,11 +1,12 @@
 #!/bin/bash
 # Generic COMIND worker array for SGE (LONI). Submitted by scripts/submit_arms.py --scheduler sge,
 # which sets -N, -o, -t 1-N and -v CONFIG=...,ARM=...,NSUB=...,COMIND_ROOT=...[,COMIND_DATA=...][,N_TRIALS=...]
-# Memory: h_vmem counts VIRTUAL memory (JAX reserves a lot); check finished tasks with
+# Memory: h_vmem counts VIRTUAL memory. A pulse fit at Z=5 reserves 9.0 GB (9.6 GB with torch, for sampler gp) and uses
+# under 1 GB; with 6G torch does not load. Check finished tasks with
 #   qacct -j <JOB_ID> | grep -E "maxvmem|ru_wallclock|exit_status"
 #$ -S /bin/bash
 #$ -q compute.q
-#$ -l h_vmem=6G
+#$ -l h_vmem=12G
 #$ -l h_rt=24:00:00
 #$ -j y
 #$ -m n

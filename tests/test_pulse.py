@@ -491,3 +491,118 @@ def test_centre_bounds_follow_pulse_start():
 def test_pulse_start_validation():
     with pytest.raises(ValueError, match="pulse_start"):
         _pulse_em(pulse_start="middle")
+
+
+# ---- search for the pulse centres (pulse_search_step) ----
+
+def _late_patients(n_pat=80):
+    """Two subtypes whose pulses sit at 4-16 y, far from the onset start."""
+    rng = np.random.default_rng(3)
+    t_span = _t_span()
+    O = np.where(np.arange(2 * B).reshape(2, B) % 2 == 0, 4.0, 15.0)
+    F = np.full((2, B), 0.03)
+    traj = _rk4(_pulse(0.1, offsets=O, mask=np.ones(B)), F=F)
+    pats = []
+    for i in range(n_pat):
+        z, b0 = i % 2, rng.uniform(0, T_MAX - 3.0)
+        dt = np.array([0.0, 1.0, 2.0])
+        x = np.array([[np.interp(b0 + d, t_span, traj[z, :, b]) for b in range(B)] for d in dt])
+        pats.append({"id": i, "X_obs": 2.0 * (2 * x - 1) + rng.normal(0, 0.02, x.shape),
+                     "dt": dt, "cog": np.zeros((3, 1)), "initial_beta": b0})
+    return pats, O
+
+
+def test_search_node_loss_matches_the_coupled_loss(pats):
+    """With the network input of the same trajectories, the node-wise losses add up to the fit's SSE (weights included)."""
+    from COMIND_transformer import pulse_search as ps
+    from COMIND_transformer.optimizer_jax import _grid
+
+    em = _pulse_em(gate_scope="all", pulse_start="onset", max_iter=1, biomarker_weights=np.linspace(0.5, 2.0, B)).fit(pats)
+    flat = em._prepare_data(pats)
+    data, meta = jc.pack_data(flat["X_obs"], flat["obs_weight"], flat["dt"], flat["ids"], flat["cog"], flat["n_patients"])
+    data = jc.shift_data(data, jc.f64(em.final_c))
+    F, O, gate = np.stack(em.cluster_f), em.pulse_offsets_, em._gate()
+    h, n_steps = _grid(em.t_span)
+    bf, af = jc.pad_beta(em.final_beta_, meta["P"]), jc.pad_assignments(em.final_assignments, meta["P"])
+    traj = solve_trajectories_jax(list(F), em.final_kappa, em.final_scalar_K, em.K, em.t_span, gate=gate)
+    d = ps.node_data(traj, data, bf, af, em.final_s, em.final_kappa, em.final_scalar_K, em.K, h)
+    c = dict(t=jnp.arange(np.asarray(traj).shape[1]) * h, h=h, w=gate.tau, m=gate.norm, lam_f=0.0, lam_o=0.0, o0=0.0,
+             lo=0.0, hi=T_MAX)
+    nodes = np.asarray(jax.vmap(jax.vmap(lambda f, o, d_: ps.node_loss(f, o, d_, c)))(jnp.asarray(F), jnp.asarray(O), d))
+    coupled = float(jc._cluster_pulse_vg(
+        jc.f64(F), jc.f64(O), jc.f64(em.final_s), jc.f64(em.final_kappa), jc.f64(em.final_scalar_K), bf, af, data,
+        jc.f64(em.K), jc.make_hyp(lambda_f=0.0, lambda_offset=0.0), h, n_steps=n_steps, gate=jc.to_jax_gate(gate))[0])
+    assert nodes.sum() == pytest.approx(coupled, rel=2e-3)
+
+
+def test_search_step_finds_far_centres():
+    """
+    Disease times, subtypes, kappa, scalar_K and s at the truth, centres at the onset start: the search lowers the coupled
+    loss and, with the usual gradient step after it, finds centres up to 12 y away.
+    (A whole EM from a poor kappa start need not: the globals step can explain the curves with kappa first.)
+    """
+    from COMIND_transformer.optimizer_jax import fit_theta_cluster_pulse_jax
+    from COMIND_transformer.pulse_search import search_pulse_centres, search_starts
+
+    pats, O_true = _late_patients()
+    em = _pulse_em(gate_scope="all", pulse_start="onset")
+    n = len(pats)
+    X = np.concatenate([p["X_obs"] for p in pats])
+    dt, ids = np.concatenate([p["dt"] for p in pats]), np.repeat(np.arange(n), 3)
+    beta, assign = np.array([p["initial_beta"] for p in pats]), np.arange(n) % 2
+    s, c = np.full(B, 4.0), np.full(B, -2.0)                  # z = s_clip (2 x - 1), s_clip = 2
+    data, meta = jc.pack_data(X, np.ones_like(X), dt, ids, np.zeros((len(X), 1)), n)
+    packed = (jc.shift_data(data, jc.f64(c)), meta)
+    F0, O0 = [np.full(B, 0.01) for _ in range(2)], np.full((2, B), em._pulse_offset_center())
+    t_span, K = _t_span(), _toy_K()
+    kw = dict(assignments=assign, s=s, scalar_K=SK, kappa=KAPPA, beta_pred=beta, lambda_f=1e-3, lambda_offset=1e-3,
+              offset_bounds=em._pulse_offset_bounds(), offset_center=em._pulse_offset_center(), packed=packed)
+
+    def step(F, O):
+        return fit_theta_cluster_pulse_jax(X - c, dt, ids, K, t_span, cluster_f=F, offsets=O, gate=em._gate(O), **kw)
+
+    def sse(F, O):
+        traj = np.asarray(solve_trajectories_jax(F, KAPPA, SK, K, t_span, gate=em._gate(O)))
+        pred = np.array([[np.interp(beta[i] + d, t_span, traj[assign[i], :, b]) for b in range(B)] for i, d in zip(ids, dt)])
+        return float(np.sum((X - (s * pred + c)) ** 2))
+
+    F1, O1, jumped = search_pulse_centres(K, t_span, starts=search_starts(2.0, T_MAX, 0), cluster_f=F0, offsets=O0,
+                                          gate=em._gate(O0), **kw)
+    assert jumped > 0 and sse(F1, O1) < sse(F0, O0)
+    for _ in range(4):
+        F1, O1 = step(F1, O1)
+        F1, O1, _ = search_pulse_centres(K, t_span, starts=search_starts(2.0, T_MAX, 0), cluster_f=F1, offsets=O1,
+                                         gate=em._gate(O1), **kw)
+    Fp, Op = F0, O0
+    for _ in range(5):
+        Fp, Op = step(Fp, Op)
+    noise = X.size * 0.02 ** 2
+    # Nodes 1 and 3 are saturated by their neighbours before their own pulse at 15 y, so the data do not determine it.
+    seen = [0, 2, 4, 5]
+    err, err_plain = (np.abs(o - O_true)[:, seen].max() for o in (O1, Op))
+    print(f"SSE search {sse(F1, O1):.3f}, gradient only {sse(Fp, Op):.3f}, noise {noise:.3f}; centre error {err:.2f} vs {err_plain:.2f}")
+    assert sse(F1, O1) < 1.2 * noise and err < 0.1
+    assert sse(F1, O1) < 1.001 * sse(Fp, Op)
+
+
+def test_search_respects_masks_bounds_and_schedule(pats):
+    from COMIND_transformer import pulse_search as ps
+
+    em = _pulse_em(pulse_start="onset", pulse_search_step=2.0)      # gate_scope connected: clinical nodes ungated
+    em.fit(pats)
+    ungated = em._gate_mask() == 0
+    assert ungated.any() and np.all(em.pulse_offsets_[:, ungated] == 0.0)
+    assert np.all((em.pulse_offsets_ >= 0) & (em.pulse_offsets_ <= T_MAX))
+    starts = ps.search_starts(2.0, T_MAX, 0)
+    assert starts[0] == 0.0 and starts[-1] == T_MAX
+    assert len(ps.search_starts(2.0, T_MAX, 10)) == 0 and len(ps.search_starts(2.0, T_MAX, 12)) == len(starts)
+
+
+def test_search_save_load_and_validation(pats, tmp_path):
+    em = _pulse_em(pulse_start="onset", pulse_search_step=4.0, estep_mode="joint_grid", estep_grid_size=21).fit(pats)
+    back = SubtypingEM.load(em.save(str(tmp_path / "m.npz")))
+    assert back.pulse_search_step == 4.0
+    np.testing.assert_array_equal(back.pulse_search_jumps_, em.pulse_search_jumps_)
+    for bad in (0.0, -1.0, 2 * T_MAX):
+        with pytest.raises(ValueError, match="pulse_search_step"):
+            _pulse_em(pulse_search_step=bad)

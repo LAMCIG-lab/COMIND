@@ -1,0 +1,59 @@
+# ENIGMA-PD + PPMI prodromal: the four arms of 2026_12_15_ADNI_W_gp, searched with Optuna's Gaussian process sampler.
+# Run guide (environment, order of steps, checks): NOTES.md in this folder. Read it before submitting.
+# Data, cohort, split, seed, folds and s bounds: as 2026_12_03_ENIGMAPD_pulse. Model and search: as the ADNI run.
+#   WF  = pulse forcing, lambda_kappa 1 and lambda_offset 0.01 fixed
+#   WN  = WF with lambda_scalar fixed at 100 around scalar_K 0.25 (keeps the network in)
+#   WNJ = WN with lambda_jsd searched (stage-distribution penalty)
+#   GR  = WN with one fitted pulse width and the RMS forcing penalty
+dataset: enigma_pd
+data_csv: $COMIND_DATA/enigma_pd   # DPMoSt base directory with analysis_<site>/data_<site>_pd.csv
+connectome: $COMIND_DATA/connectomes/K_82_log_knn8_row.csv
+n_subtypes: 3
+data:
+  sites: [ppmi_pd, ppmi_prodromal, singapore, stanford, oxford]
+  missing: mask
+  state: either      # TD / PIGD / UPDRS-III: OFF, else ON
+  split: ppmi_strat  # PPMI PD + prodromal 50 / 50 on NSD x subgroup
+  train_subgroups: []
+  exclude_subgroups: [Hyposmia]
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0
+  s_upper: 4.0         # ADNI used 3
+  lambda_jsd: 0.0
+  scalar_K_center: 0.25
+  gate_kind: pulse
+  gate_scope: all
+  pulse_start: width   # every centre starts at, and is pulled to, its own half-width: the pulse starts at t = 0
+  pulse_shape: fixed
+  lambda_kappa: 1.0
+  lambda_offset: 0.01
+n_init: 2
+objective: cv_lse
+cv_folds: 3
+cvic: true
+polish_f: true
+n_trials: 100
+n_startup_trials: 15
+sampler: gp            # needs torch (conda env comind-optuna); "tpe" is the fallback
+loss_cap: null         # SET BEFORE SUBMITTING (NOTES.md, step 4). ADNI's 1.2 does not carry over.
+worker_hours: 23.5     # below h_rt=24:00:00 in scripts/submit.sge
+arms:
+  WF:
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_scalar: [1.0e-2, 1.0e3, true], gate_sigma: [1.0e-2, 0.95, true]}
+  WN:
+    estimator: {lambda_scalar: 100.0}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], gate_sigma: [1.0e-2, 0.95, true]}
+  WNJ:
+    estimator: {lambda_scalar: 100.0}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], gate_sigma: [1.0e-2, 0.95, true], lambda_jsd: [1.0e-1, 1.0e3, true]}
+  GR:
+    estimator: {lambda_scalar: 100.0, pulse_shape: global, forcing_penalty: rms}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], gate_sigma: [1.0e-2, 0.95, true]}

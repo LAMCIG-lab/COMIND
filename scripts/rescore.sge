@@ -2,7 +2,7 @@
 # One fresh-fold CVIC fit on SGE (fold = SGE_TASK_ID - 1). Submitted by scripts/rescore_cvic.py --scheduler sge.
 #$ -S /bin/bash
 #$ -q compute.q
-#$ -l h_vmem=6G
+#$ -l h_vmem=12G
 #$ -l h_rt=12:00:00
 #$ -j y
 #$ -m n

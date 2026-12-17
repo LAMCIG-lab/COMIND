@@ -148,9 +148,9 @@ def train_beta(df: pd.DataFrame, x_train: List[Dict[str, Any]], t_max: float, se
     shift_beta({str(k): v for k, v in pid_to_beta.items()}, x_train, t_max)
 
 
-def load(data_csv: str, connectome: str, *, include_cn_amyloid_pos: bool = False,
-         cn_apos_in_main_split: bool = False, t_max: float = 40.0, seed: int = 75,
-         test_size: float = 0.2) -> Dataset:
+def _read(data_csv: str):
+    """``(df, imaging columns, W-score reference IDs, counts)``: W-scores flipped and masked, MoCA filled
+    from MMSE, visits without any model input dropped."""
     df = pd.read_csv(data_csv, low_memory=False)
     ref_ids = set(df.loc[df["wscore_ref"].astype(str).isin(["True", "true", "1"]), ID_COL].astype(str))
     img = imaging_cols(df.columns)
@@ -170,6 +170,35 @@ def load(data_csv: str, connectome: str, *, include_cn_amyloid_pos: bool = False
     df["MOCA"], df["ADAS13"] = df["MOCA__raw"], df["ADAS13__raw"]  # replaced by clinical_to_z
 
     df = df.loc[df[x_cols].notna().any(axis=1)].sort_values([ID_COL, TIME_COL])
+    return df, img, ref_ids, {"n_imaging_cells_masked": n_masked, "n_moca_filled_from_mmse": int(fill.sum())}
+
+
+def load_amyloid_negative(data_csv: str, train_ids: Sequence[str]) -> List[Dict[str, Any]]:
+    """
+    Amyloid-negative people for a fitted model to place; they are never fitted or used for selection.
+
+    Any baseline diagnosis, at least ``MIN_MRI`` scans. People who defined the W-scores (``wscore_ref``, all CN)
+    are left out: their imaging is normal by construction. Clinical z-scores use the model's training people.
+    """
+    df, img, ref_ids, _ = _read(data_csv)
+    df[ID_COL] = df[ID_COL].astype(str)
+    by_id = df.groupby(ID_COL, sort=False)
+    n_mri = df[img].notna().any(axis=1).groupby(df[ID_COL]).sum()
+    label = by_id[AMYLOID_COL].first().astype(str).str.strip()
+    keep = label.index[(label == "A-") & (n_mri.loc[label.index] >= MIN_MRI) & by_id[DX_BL_COL].first().notna()
+                       & ~label.index.isin(ref_ids)]
+    if set(keep) & set(map(str, train_ids)):
+        raise RuntimeError("amyloid-negative people found in the training set")
+    df, _ = clinical_to_z(df, ID_COL, TIME_COL, CLINICAL_Z, list(map(str, train_ids)))
+    return parse_data(df[df[ID_COL].isin(keep)], subj_id_col=ID_COL, time_col=TIME_COL, X_cols=img + CLINICAL_COLS,
+                      clinical_cols=[], metadata_cols=[c for c in METADATA_COLS if c in df.columns])
+
+
+def load(data_csv: str, connectome: str, *, include_cn_amyloid_pos: bool = False,
+         cn_apos_in_main_split: bool = False, t_max: float = 40.0, seed: int = 75,
+         test_size: float = 0.2) -> Dataset:
+    df, img, ref_ids, counts = _read(data_csv)
+    x_cols = img + CLINICAL_COLS
     rule = {pid: subject_keep(g, img, include_cn_amyloid_pos) for pid, g in df.groupby(ID_COL, sort=False)}
     keep = [pid for pid, r in rule.items() if r in ("keep", "cn_apos")]
     if ref_ids & set(map(str, keep)):
@@ -199,8 +228,7 @@ def load(data_csv: str, connectome: str, *, include_cn_amyloid_pos: bool = False
         x_train=x_train, x_val=[by_id[i] for i in val_ids], K=K, x_cols=x_cols,
         groups=biomarker_groups(x_cols, CLINICAL_COLS), extra_val=extra,
         info={"n_train": len(x_train), "n_val": len(val_ids), "n_val_cn_apos": len(val_cn_ids),
-              "n_imaging_cells_masked": n_masked, "n_moca_filled_from_mmse": int(fill.sum()),
-              "clinical_z": z_info},
+              **counts, "clinical_z": z_info},
     )
 
 

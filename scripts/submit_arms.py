@@ -76,7 +76,8 @@ def main():
             env = f"CONFIG={config},ARM={arm},NSUB={z},COMIND_ROOT={ROOT}{data_root}"
             if args.n_trials:
                 env += f",N_TRIALS={args.n_trials}"
-            load_config(config, arm=None if arm == "main" else arm, n_subtypes=z)  # validate now
+            if load_config(config, arm=None if arm == "main" else arm, n_subtypes=z).sampler == "gp":  # also validates
+                env += ",COMIND_ENV=comind-optuna"
             logs = os.path.join(exp_dir, arm, f"k{z}", "logs")
             cmd = ["qsub", *(["-hold_jid", args.hold_jid] if args.hold_jid else []), "-N", f"{os.path.basename(exp_dir).split('_', 3)[-1][:8]}_{arm}_k{z}", "-o", logs + "/",
                    "-t", array_range(args.scheduler, n_workers),

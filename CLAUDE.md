@@ -8,9 +8,15 @@ COMIND fits disease-progression subtypes with an EM model whose trajectories sol
 
 - `pip install -e .` into a conda env named `comind`; job scripts activate it. Run scripts with
   that env's python, never the system one (it lacks optuna / jax).
+- `sampler: gp` (Gaussian process search) also needs torch: env `comind-optuna`, a clone of `comind` plus
+  `torch==2.5.1` (CPU), which `submit_arms.py` then activates by itself. How to build it: step 1 of
+  `experiments/2026_12_17_ENIGMAPD_W_gp/NOTES.md`.
+- Several checkouts may exist and the env's editable install points at one of them: `export PYTHONPATH=$PWD` in the
+  checkout you mean to run.
 - Data is not in git (DUA). Set `COMIND_DATA` to the data root; configs expand `$COMIND_DATA`.
   Never commit subject-level data, results, journals, logs or notebooks; `.gitignore` tracks only
   each experiment folder's `config.yaml` and `NOTES.md` (`tests/test_repo_privacy.py` checks).
+  Figures, thesis, paper, poster and abstract material stay on the server too.
 
 ## Running an experiment
 
@@ -19,12 +25,13 @@ a journal in `<experiment>/<arm>/k<Z>/`. Workers join a study and stop at `n_tri
 
     python scripts/run_experiment.py <config> --arm P --n-subtypes 2 --smoke      # 1 short trial first
     python scripts/submit_arms.py <config> --n-subtypes 1 2 3 4 5 --workers 3 8 10 11 13
+    python scripts/search_status.py experiments/<dated>    # progress, losses, share of trials from the GP
     python scripts/rescore_cvic.py experiments/<dated> --arm P --n-subtypes 1 2 3 4 5  # after studies finish
     python scripts/select_z.py experiments/<dated> --arms P
-    python scripts/build_analysis_notebook.py ADNI|PPMI_POOLED <arm> <experiment> [--compare <other experiment>]
+    python scripts/build_analysis_notebook.py ADNI|PPMI_POOLED|ENIGMAPD <arm> <experiment> [--compare <other experiment>]
 
 - Schedulers: `--scheduler pbs` (default, `scripts/submit.pbs`, orpheus: Torque + Maui) or
-  `--scheduler sge` (`scripts/submit.sge`, LONI: `compute.q`, h_vmem 6G, h_rt 24h). On a new
+  `--scheduler sge` (`scripts/submit.sge`, LONI: `compute.q`, h_vmem 12G, h_rt 24h). On a new
   cluster, check the queue, memory and runtime limits in the job script before submitting.
 - Fit time grows about linearly with Z (Z=5 is ~8x Z=1), so give larger Z more workers. Keep the
   worker counts of the runs you compare against (3 8 10 11 13 ADNI, 2 6 7 8 10 PPMI for the gate
@@ -45,7 +52,7 @@ a journal in `<experiment>/<arm>/k<Z>/`. Workers join a study and stop at `n_tri
   Gradients are reverse-mode autodiff through the RK4 solve; `tests/test_pulse.py` checks them
   against forward sensitivity equations.
 
-## Gated / pulse forcing (branch gated_f)
+## Gated / pulse forcing
 
 `gate_kind` sets g(t): `None` (constant f), `"exp"`, `"step"` or `"pulse"`.
 
@@ -59,15 +66,20 @@ a journal in `<experiment>/<arm>/k<Z>/`. Workers join a study and stop at `n_tri
 - Pulse fits start from the ungated (dense) init. `pulse_start` sets where the centres start and
   where the `lambda_offset` ridge pulls them: `peak` (default, used by the 2026_12_03 ADNI / PPMI
   runs) = 0, so half of each pulse lies before t = 0; `onset` = min(w, t_max / 2), so a pulse up to
-  w = t_max / 2 lies wholly on the timeline with g(0) = 0 and a wider one is centred on it. Use
-  `onset` for new runs (why: the ENIGMA-PD pulse NOTES). The gradient step moves the centres less
-  than about 1 y from their start either way (`experiments/2026_12_08_pulse_recovery/NOTES.md`).
+  w = t_max / 2 lies wholly on the timeline with g(0) = 0 and a wider one is centred on it;
+  `width` = each pulse's own w, so a pulse of any width starts at t = 0. Use `width` for new
+  runs. The gradient step moves the centres little from their start (`experiments/2026_12_08_pulse_recovery/NOTES.md`).
   The sparse seed init (`n_seeds`, `seed_dose`) applies only to exp / step gates (arms A / B of
   2026_12_01).
-- Reference experiments: `experiments/2026_12_01_*_gate_params` (G0 ungated, G1, A, B) and
+- `pulse_shape`: `fixed` (one w per trial, from `gate_sigma`) or fitted with f: `global`, `subtype`, `biomarker`,
+  `subtype_biomarker` (`gate_sigma` is then the start). On ADNI a fitted width collapsed to a spike at t = 0
+  under the plain penalty; with `forcing_penalty: rms`, which replaces it, the width stayed at 1 - 3 y.
+- `lambda_scalar: 100` (centre 0.25) keeps the network in; searched freely on ADNI it went to zero.
+- Current reference: `experiments/2026_12_15_ADNI_W_gp` (arms WF, WN, WNJ, GR; GP sampler, 100 trials per Z), and
+  `experiments/2026_12_17_ENIGMAPD_W_gp`, the same on ENIGMA-PD and the template for a new dataset. `loss_cap` is
+  per dataset: set it from that dataset's own losses.
+- Earlier experiments: `experiments/2026_12_01_*_gate_params` (G0 ungated, G1, A, B) and
   `experiments/2026_12_03_*_pulse` (arm P); each NOTES.md has the design and notebook command.
-  `experiments/2026_12_03_ENIGMAPD_pulse` (arm P, onset start) is the template for a new dataset:
-  copy that dataset's latest config and add the pulse keys and search dimensions.
 
 ## Tests
 

@@ -1,0 +1,45 @@
+# ADNI, time-localized (pulse) forcing with a search for the pulse centres. Branch centre_search (from gated_f).
+# Pairs with 2026_12_08_ADNI_pulse_free_centres, 2026_12_03_ADNI_pulse (P) and 2026_12_01_ADNI_gate_params (G0, G1, A, B):
+# same data, seed, folds. Differs from 2026_12_08_ADNI_pulse_free_centres only in how each fit is optimized:
+#   pulse_search_step 2: every region tries start centres 0, 2, ..., 40 y (COMIND_transformer/pulse_search.py);
+#   estep_mode joint_grid, 81 points: every patient tries disease times 0, 0.5, ..., 40 y in every subtype.
+# One global gate_sigma per trial (log 0.01-0.95, up to ~constant forcing), as in the professor's note.
+dataset: adni
+data_csv: $COMIND_DATA/adni/yuto_obs_v2/ADNI_longitudinal_yuto_obs_harmonized.csv
+connectome: $COMIND_DATA/iit_connectivity_matrix/connectome_experiment_10_19_2026/K_82_log_knn8_row.csv
+n_subtypes: 3
+data:
+  include_cn_amyloid_pos: true
+  cn_apos_in_main_split: true
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0
+  s_upper: 3.0
+  lambda_jsd: 0.0
+  scalar_K_center: 0.25
+  gate_kind: pulse
+  gate_scope: all
+  lambda_offset: 1.0   # overridden by the search
+  pulse_start: onset
+  pulse_search_step: 2.0
+  estep_mode: joint_grid
+  estep_grid_size: 81
+n_init: 2
+objective: cv_lse
+cv_folds: 3
+cvic: true
+polish_f: true
+n_trials: 200
+n_startup_trials: 15
+worker_hours: 71.5
+arms:
+  # pulse, free per-region kappa on every node (as G0 / B)
+  P:
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_kappa: [1.0e-2, 1.0e4, true], lambda_scalar: [1.0e-2, 1.0e3, true], gate_sigma: [1.0e-2, 0.95, true], lambda_offset: [1.0e-3, 1.0, true]}

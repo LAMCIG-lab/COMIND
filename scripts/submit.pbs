@@ -10,7 +10,7 @@
 set -eo pipefail
 ARRAY_ID="${PBS_ARRAYID:-0}"
 source ~/miniconda3/etc/profile.d/conda.sh
-conda activate comind
+conda activate "${COMIND_ENV:-comind}"   # comind-optuna for sampler: gp (needs torch)
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONUNBUFFERED=1
 export PYTHONPATH="${COMIND_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 export XLA_FLAGS="${XLA_FLAGS:-} --xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
