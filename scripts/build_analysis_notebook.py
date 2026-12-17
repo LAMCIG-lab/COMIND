@@ -1162,6 +1162,104 @@ for name, x, y in [("beta vs CSF pTau", "beta", "PTAU_bl_num")] + [(f"stage vs {
 print(f"{SPLIT_NAME['neg_cu']}: {len(cu)} people")
 display(formatted(pd.DataFrame(cu_rows).T, {"n": "{:.0f}", "r": "{:+.2f}", "p": "{:.2g}"}))
 ''')
+    md("## Predicted age of onset (PAOS) and APOE4\n\n"
+       "PAOS = age at the first visit - beta (beta = fitted disease time at the first visit, years), the age at which the "
+       "model puts the start of the person's trajectory. Its zero point is the model's t = 0, so compare PAOS between "
+       "people, not with a clinical onset age. APOE4 carriers are expected to have an earlier onset.\n\n"
+       "One row per person, so there is nothing for a random effect to act on: the models are ordinary regressions. "
+       "Ordinal logistic regression (proportional odds) of the number of APOE4 alleles (0 < 1 < 2) on PAOS; the odds "
+       "ratio is per 10 years later onset (below 1 = later onset, fewer alleles). The interaction test compares "
+       "`alleles ~ PAOS + subtype + PAOS x subtype` with the model without the interaction (likelihood ratio, Z - 1 "
+       "degrees of freedom): does the PAOS-APOE4 link differ between subtypes? The linear model (alleles as a number, "
+       "OLS) is the same test as a check. The first rows use age at the first visit in place of PAOS, to show what beta adds.")
+    code('''
+from scipy.stats import spearmanr
+from statsmodels.miscmodels.ordinal_model import OrderedModel
+
+pa = person.copy()
+pa["PAOS"] = pa["AGE"] - pa["beta"]
+pa = pa.dropna(subset=["PAOS", "APOE4", "subtype"])
+pa["alleles"] = pa["APOE4"].round().astype(int)
+pa["subtype"] = pa["subtype"].astype(int)
+PA_GROUPS = {"train": ["train"], "val": ["val"], "train + val": ["train", "val"], "neg": ["neg"]}
+PA_NAME = {**SPLIT_NAME, "train + val": "Train + validation"}
+
+
+def ordinal(y, X):
+    """Proportional-odds logit fit, or None if it fails (a subtype with one allele count, say)."""
+    try:
+        m = OrderedModel(np.asarray(y), np.asarray(X, float), distr="logit").fit(method="bfgs", maxiter=2000, disp=False)
+        return m if np.isfinite(m.llf) else None
+    except Exception:
+        return None
+
+
+def design(d, x, interaction):
+    """Predictor (per 10 y, centred), subtype dummies and, if asked, their products. No intercept (OrderedModel has cuts)."""
+    X = pd.DataFrame({"x": (d[x] - d[x].mean()) / 10.0}, index=d.index)
+    dummies = pd.get_dummies(d["subtype"], prefix="s", drop_first=True, dtype=float)
+    X = X.join(dummies)
+    if interaction:
+        for c in dummies:
+            X["x:" + c] = X["x"] * X[c]
+    return X
+
+
+def link_tests(d, x):
+    """{column: value} for predictor x: Spearman, ordinal OR and p, subtype x predictor interaction (ordinal and OLS)."""
+    out = {"n": len(d), "n 0/1/2 alleles": "/".join(str(int((d["alleles"] == a).sum())) for a in (0, 1, 2))}
+    out["Spearman rho"], out["p (Spearman)"] = spearmanr(d[x], d["alleles"])
+    m = ordinal(d["alleles"], (d[[x]] - d[x].mean()) / 10.0)
+    out["OR per 10 y"], out["p (ordinal)"] = (np.exp(m.params[0]), m.pvalues[0]) if m is not None else (np.nan, np.nan)
+    k = d["subtype"].nunique()
+    if k > 1:
+        small, big = ordinal(d["alleles"], design(d, x, False)), ordinal(d["alleles"], design(d, x, True))
+        out["interaction p (ordinal)"] = lr_test(big, small, k - 1)[1] if small is not None and big is not None else np.nan
+        f_ = f"alleles ~ {x} * C(subtype)"
+        ols_big, ols_small = smf.ols(f_, d).fit(), smf.ols(f_.replace("*", "+"), d).fit()
+        out["interaction p (linear)"] = float(ols_big.compare_f_test(ols_small)[1])
+    return out
+
+
+rows, slope_rows = {}, {}
+for name, splits in PA_GROUPS.items():
+    d = pa[pa["split"].isin(splits)]
+    for x in ("AGE", "PAOS"):
+        rows[PA_NAME[name], "age at first visit" if x == "AGE" else "PAOS"] = link_tests(d, x)
+    for k in sorted(d["subtype"].unique()):
+        g = d[d["subtype"] == k]
+        m = ordinal(g["alleles"], (g[["PAOS"]] - g["PAOS"].mean()) / 10.0) if g["alleles"].nunique() > 1 else None
+        rho, p_rho = spearmanr(g["PAOS"], g["alleles"]) if len(g) > 2 else (np.nan, np.nan)
+        slope_rows[PA_NAME[name], f"subtype {k + 1}"] = {
+            "n": len(g), "n 0/1/2 alleles": "/".join(str(int((g["alleles"] == a).sum())) for a in (0, 1, 2)),
+            "PAOS mean (y)": g["PAOS"].mean(), "Spearman rho": rho, "p (Spearman)": p_rho,
+            "OR per 10 y": np.exp(m.params[0]) if m is not None else np.nan, "p (ordinal)": m.pvalues[0] if m is not None else np.nan}
+
+pa_fmt = {"Spearman rho": "{:+.2f}", "OR per 10 y": "{:.2f}", "PAOS mean (y)": "{:.1f}",
+          **{c: "{:.2g}" for c in ("p (Spearman)", "p (ordinal)", "interaction p (ordinal)", "interaction p (linear)")}}
+paos_table = pd.DataFrame(rows).T
+display(formatted(paos_table, {c: f for c, f in pa_fmt.items() if c in paos_table}))
+print("Per subtype, PAOS only:")
+paos_slopes = pd.DataFrame(slope_rows).T
+display(formatted(paos_slopes, {c: f for c, f in pa_fmt.items() if c in paos_slopes}))
+
+fig, axes = plt.subplots(1, 3, figsize=(18, 4.8), sharey=True)
+jit = np.random.default_rng(0)
+for ax, name in zip(axes, ("train", "val", "neg")):
+    d = pa[pa["split"].isin(PA_GROUPS[name])]
+    for k in sorted(d["subtype"].unique()):
+        g = d[d["subtype"] == k]
+        off = (k - (Z - 1) / 2) * 0.12
+        ax.scatter(g["alleles"] + off + jit.uniform(-0.04, 0.04, len(g)), g["PAOS"], s=10, alpha=0.5, color=colors[k], linewidths=0)
+        means = g.groupby("alleles")["PAOS"].mean()
+        ax.plot(means.index + off, means.values, "-o", color=colors[k], lw=1.6, ms=5, label=f"subtype {k + 1}")
+    ax.set(xticks=[0, 1, 2], xlabel="APOE4 alleles", title=f"{PA_NAME[name]} (n={len(d)})")
+    ax.grid(True, axis="y", alpha=0.3)
+axes[0].set_ylabel("PAOS = age at first visit - beta (y)")
+axes[0].legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+''')
 elif DS == "PPMI":
     md("## Staging: NSD and Hoehn & Yahr vs disease time\n\n"
        "Train: disease time at the final visit (beta + follow-up) against the stage at that visit. "

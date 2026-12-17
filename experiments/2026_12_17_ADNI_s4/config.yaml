@@ -1,0 +1,51 @@
+# ADNI with the professor's to-dos of 2026-12-17: clipping level s in [1, 4] (was [1, 3]) and Z chosen at alpha 0.005
+# (select_z.py default since 2026-12-17; was 0.05). Same data, seed and folds as 2026_12_15_ADNI_W_gp, so both arms pair
+# per subject with that run's arms.
+#   WNJ = WNJ of 2026_12_15_ADNI_W_gp with s in [1, 4]
+#   GC  = GR of 2026_12_15_ADNI_W_gp (one fitted pulse width, RMS forcing penalty) with a constant-like start: centres start
+#         at, and are pulled to, t = 0 (pulse_start: peak) and the start width is wide (gate_sigma 0.5 - 0.95, w = 40 - 760 y),
+#         so every fit starts from nearly constant forcing and the fit narrows the pulse only if the data ask for it.
+dataset: adni
+data_csv: $COMIND_DATA/adni/yuto_obs_v2/ADNI_longitudinal_yuto_obs_harmonized.csv
+connectome: $COMIND_DATA/iit_connectivity_matrix/connectome_experiment_10_19_2026/K_82_log_knn8_row.csv
+n_subtypes: 3
+data:
+  include_cn_amyloid_pos: true
+  cn_apos_in_main_split: true
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0
+  s_upper: 4.0
+  lambda_jsd: 0.0
+  scalar_K_center: 0.25
+  lambda_scalar: 100.0
+  gate_kind: pulse
+  gate_scope: all
+  pulse_start: width
+  pulse_shape: fixed
+  lambda_kappa: 1.0
+  lambda_offset: 0.01
+n_init: 2
+objective: cv_lse
+cv_folds: 3
+cvic: true
+polish_f: true
+n_trials: 100
+n_startup_trials: 15
+sampler: gp
+# As 2026_12_15_ADNI_W_gp: its best losses were 0.97 - 1.08 and about 95% of trials lay below 1.2.
+loss_cap: 1.2
+worker_hours: 71.5
+arms:
+  WNJ:
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], gate_sigma: [1.0e-2, 0.95, true], lambda_jsd: [1.0e-1, 1.0e3, true]}
+  GC:
+    estimator: {pulse_start: peak, pulse_shape: global, forcing_penalty: rms}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], gate_sigma: [0.5, 0.95, true]}

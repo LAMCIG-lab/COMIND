@@ -1,10 +1,8 @@
-# ENIGMA-PD + PPMI prodromal: the four arms of 2026_12_15_ADNI_W_gp, searched with Optuna's Gaussian process sampler.
+# ENIGMA-PD + PPMI prodromal: arm WNJ of 2026_12_15_ADNI_W_gp, searched with Optuna's Gaussian process sampler.
 # Run guide (environment, order of steps, checks): NOTES.md in this folder. Read it before submitting.
 # Data, cohort, split, seed, folds and s bounds: as 2026_12_03_ENIGMAPD_pulse. Model and search: as the ADNI run.
-#   WF  = pulse forcing, lambda_kappa 1 and lambda_offset 0.01 fixed
-#   WN  = WF with lambda_scalar fixed at 100 around scalar_K 0.25 (keeps the network in)
-#   WNJ = WN with lambda_jsd searched (stage-distribution penalty)
-#   GR  = WN with one fitted pulse width and the RMS forcing penalty
+#   WNJ = pulse forcing, lambda_kappa 1 and lambda_offset 0.01 fixed, lambda_scalar 100 around scalar_K 0.25 (keeps the
+#         network in), lambda_jsd searched (stage-distribution penalty)
 dataset: enigma_pd
 data_csv: $COMIND_DATA/enigma_pd   # DPMoSt base directory with analysis_<site>/data_<site>_pd.csv
 connectome: $COMIND_DATA/connectomes/K_82_log_knn8_row.csv
@@ -46,14 +44,7 @@ sampler: gp            # needs torch (conda env comind-optuna); "tpe" is the fal
 loss_cap: null         # SET BEFORE SUBMITTING (NOTES.md, step 4). ADNI's 1.2 does not carry over.
 worker_hours: 23.5     # below h_rt=24:00:00 in scripts/submit.sge
 arms:
-  WF:
-    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_scalar: [1.0e-2, 1.0e3, true], gate_sigma: [1.0e-2, 0.95, true]}
-  WN:
-    estimator: {lambda_scalar: 100.0}
-    search_space: {lambda_f: [1.0e-2, 1.0e6, true], gate_sigma: [1.0e-2, 0.95, true]}
   WNJ:
     estimator: {lambda_scalar: 100.0}
     search_space: {lambda_f: [1.0e-2, 1.0e6, true], gate_sigma: [1.0e-2, 0.95, true], lambda_jsd: [1.0e-1, 1.0e3, true]}
-  GR:
-    estimator: {lambda_scalar: 100.0, pulse_shape: global, forcing_penalty: rms}
-    search_space: {lambda_f: [1.0e-2, 1.0e6, true], gate_sigma: [1.0e-2, 0.95, true]}
+

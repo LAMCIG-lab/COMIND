@@ -1,7 +1,7 @@
 """
 Pick n_subtypes per arm with the ordered Tukey test on fresh-fold CVIC. Read-only.
 
-    python scripts/select_z.py experiments/<dated> [--arms S1 S2] [--alpha 0.05]
+    python scripts/select_z.py experiments/<dated> [--arms S1 S2] [--alpha 0.005]
 
 Needs a finished study for each candidate Z (<arm>/k1, k2, ...), all run with
 cvic: true, and their fresh-fold re-scores (scripts/rescore_cvic.py). Each Z's
@@ -20,7 +20,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("exp_dir")
     ap.add_argument("--arms", nargs="+", help="default: every arm in config.yaml")
-    ap.add_argument("--alpha", type=float, default=0.05)
+    ap.add_argument("--alpha", type=float, default=0.005,
+                    help="family level, split over the tests (Bonferroni); 0.05 before 2026-12-17")
     ap.add_argument("--no-bonferroni", action="store_true")
     ap.add_argument("--min-z", type=int, default=1,
                     help="test only Z >= this (floor on the answer; writes z_selection_minz<N>.json)")

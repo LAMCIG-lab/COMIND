@@ -43,9 +43,12 @@ def best_trial(study_dir: str, by: Optional[str] = "cv_cvic") -> FrozenTrial:
 
 
 def select_z(exp_dir: str, arm: str, *, by: Optional[str] = "cv_cvic", rescored: bool = False,
-             alpha: float = 0.05, bonferroni: bool = True, n_draw: int = 200_000,
+             alpha: float = 0.005, bonferroni: bool = True, n_draw: int = 200_000,
              seed: int = 0, min_z: int = 1) -> Dict[str, Any]:
     """Run the ordered Tukey test over every ``<exp_dir>/<arm>/k<Z>`` study with Z >= ``min_z``.
+
+    ``alpha`` is the family level, split over the tests (Bonferroni). It was 0.05 until 2026-12-17 (calibrated
+    on Boris's synthetic runs, before ``zsym``); 0.005 from then on, for ENIGMA-PD and later runs.
 
     ``rescored=True`` tests the fresh-fold scores of ``rescore.py`` (see there) instead of
     the in-study CV scores the best trial was chosen on.

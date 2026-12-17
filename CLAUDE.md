@@ -47,7 +47,8 @@ a journal in `<experiment>/<arm>/k<Z>/`. Workers join a study and stop at `n_tri
 
 - Compare fits and choose Z by held-out CVIC: fresh-fold rescoring plus the ordered Tukey test
   (`select_z.py`), paired per-subject differences between arms run on the same data, seed and
-  folds. BIC is not used.
+  folds. BIC is not used. The Tukey test's family alpha is 0.005 (`select_z.py` default) since
+  2026-12-17; runs before that used 0.05 (`alpha_per_test` in each `z_selection.json` records it).
 - JAX RK4 everywhere: fit, transform and scoring (`backend: jax`, `transform_backend: jax`).
   Gradients are reverse-mode autodiff through the RK4 solve; `tests/test_pulse.py` checks them
   against forward sensitivity equations.
@@ -75,8 +76,11 @@ a journal in `<experiment>/<arm>/k<Z>/`. Workers join a study and stop at `n_tri
   `subtype_biomarker` (`gate_sigma` is then the start). On ADNI a fitted width collapsed to a spike at t = 0
   under the plain penalty; with `forcing_penalty: rms`, which replaces it, the width stayed at 1 - 3 y.
 - `lambda_scalar: 100` (centre 0.25) keeps the network in; searched freely on ADNI it went to zero.
+- A wide pulse is constant forcing only with `pulse_start: peak` (centred at t = 0). With `width` its centre lies far
+  beyond the timeline and it delivers almost nothing on [0, t_max] (sigma 0.9: g <= 0.009). A fitted width stays near
+  its start, so the start range matters (`experiments/2026_12_17_ADNI_s4/NOTES.md`).
 - Current reference: `experiments/2026_12_15_ADNI_W_gp` (arms WF, WN, WNJ, GR; GP sampler, 100 trials per Z), and
-  `experiments/2026_12_17_ENIGMAPD_W_gp`, the same on ENIGMA-PD and the template for a new dataset. `loss_cap` is
+  `experiments/2026_12_17_ENIGMAPD_W_gp`, arm WNJ on ENIGMA-PD and the template for a new dataset. `loss_cap` is
   per dataset: set it from that dataset's own losses.
 - Earlier experiments: `experiments/2026_12_01_*_gate_params` (G0 ungated, G1, A, B) and
   `experiments/2026_12_03_*_pulse` (arm P); each NOTES.md has the design and notebook command.
