@@ -1,0 +1,13 @@
+#!/bin/bash
+# All fits of the notebook on one node:  qsub -l nodes=1:ppn=16 -v COMIND_ROOT=/path/to/COMIND run_fits.pbs
+#PBS -N pulse_nb
+#PBS -l walltime=04:00:00
+#PBS -l mem=48gb
+#PBS -j oe
+#PBS -m a
+
+set -eo pipefail
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate comind
+export PYTHONPATH="${COMIND_ROOT}" PYTHONUNBUFFERED=1
+time python "${COMIND_ROOT}/notebooks/synthetic-experiments/2026_12_08_pulse_recovery/run_fits.py" 16
