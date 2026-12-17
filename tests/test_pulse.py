@@ -444,10 +444,10 @@ def test_validation():
 
 @pytest.mark.parametrize("start", ["peak", "onset"])
 def test_pulse_start_sets_centre_start_and_ridge_centre(pats, start):
-    """A huge ridge holds every gated centre at its start: 0 ("peak") or min(w, t_max) ("onset")."""
+    """A huge ridge holds every gated centre at its start: 0 ("peak") or min(w, t_max / 2) ("onset")."""
     em = _pulse_em(pulse_start=start, lambda_offset=1e9, max_iter=1).fit(pats)
     w = pulse_width(0.1, T_MAX)
-    expect = 0.0 if start == "peak" else min(w, T_MAX)
+    expect = 0.0 if start == "peak" else min(w, T_MAX / 2)
     assert em._pulse_offset_center() == pytest.approx(expect)
     conn = em._connected_mask()  # gate_scope "connected": only these are gated
     np.testing.assert_allclose(em.pulse_offsets_[:, conn], expect, atol=1e-4)
@@ -470,6 +470,22 @@ def test_offset_center_is_inert_without_the_ridge(pats):
     np.testing.assert_array_equal(O0, O1)
     for f0, f1 in zip(F0, F1):
         np.testing.assert_array_equal(f0, f1)
+
+
+@pytest.mark.parametrize("sigma", [0.02, 0.1, 0.3, 0.4, 0.5, 0.8, 0.95])
+def test_onset_centre_delivers_the_full_mean_rate(sigma):
+    """At the onset start the gate averages 1 over [0, t_max] at every width (peak loses up to half)."""
+    em = _pulse_em(pulse_start="onset", gate_sigma=sigma)
+    c = em._pulse_offset_center()
+    t = np.linspace(0.0, T_MAX, 200001)
+    w = pulse_width(sigma, T_MAX)
+    g = triweight((t - c) / w) / pulse_norm(w, T_MAX)
+    assert np.trapz(g, t) / T_MAX == pytest.approx(1.0, abs=1e-6)
+
+
+def test_centre_bounds_follow_pulse_start():
+    assert _pulse_em(pulse_start="onset")._pulse_offset_bounds() == (0.0, T_MAX)
+    assert _pulse_em(pulse_start="peak")._pulse_offset_bounds() == (-T_MAX, T_MAX)
 
 
 def test_pulse_start_validation():

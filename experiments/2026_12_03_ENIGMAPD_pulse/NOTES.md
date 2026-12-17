@@ -18,20 +18,21 @@ first (setup, conventions). Branch: `gated_f`. Config: `config.yaml` in this fol
 
   so f_zb is the mean forcing rate over a T-window. sigma -> 1 gives constant forcing (W0's model), sigma -> 0 a
   narrow seeding pulse at o_zb. Centres o_zb (one per subtype and node) are fitted with f in the cluster step,
-  with ridge `0.5 * lambda_offset * sum((o - o_0)^2)`, o_0 = min(w, 40) (`pulse_start: onset`), and bounds
-  +-40 y. `gate_scope: all`: clinical scores are pulsed
+  with ridge `0.5 * lambda_offset * sum((o - o_0)^2)`, o_0 = min(w, 20) (`pulse_start: onset`), and bounds
+  0 to 40 y. `gate_scope: all`: clinical scores are pulsed
   like regions. kappa free per region on every node.
 - **Observation model and solver:** zsym, s fitted in [1, 4]; JAX RK4 (fit, transform and scoring), step
   0.05 y on t in [0, 40]; gradients by reverse-mode autodiff.
 
 ## Initial conditions
 
-- **x(0) = 0.01** in every node (`epsilon`).
+- **x(0) = 0** in every node (as in the professor's note; growth starts only through f).
 - **f:** the ungated dense k-means init, 2 restarts: restart 0 = data-driven f (0.002 - 0.03 per node, from
   k-means on the imaging patterns), restart 1 = small random f (0.005 - 0.02). No sparse seeds (`n_seeds` /
   `seed_dose` are for exp / step gates only). The restart with the lower penalized objective is kept.
-- **Pulse centres o_zb = min(w, 40)** for every subtype and node (`pulse_start: onset`): each pulse lies wholly
-  on the timeline, so the forcing is 0 at t = 0, peaks at t = w and is 0 again from t = 2w. (The ADNI / PPMI
+- **Pulse centres o_zb = min(w, 20)** for every subtype and node (`pulse_start: onset`): a pulse with w <= 20 y
+  lies wholly on the timeline, so the forcing is 0 at t = 0, peaks at t = w and is 0 again from t = 2w; a wider
+  one is centred on the timeline (constant forcing as w grows). (The ADNI / PPMI
   pulse runs used the default `pulse_start: peak`: centres at 0, forcing at its maximum at t = 0, with half of
   each pulse cut off before the timeline.)
 - **kappa = 0** at the start (both restarts).
@@ -96,8 +97,12 @@ about 0 - 2 y of 0 (best ADNI Z=3 trial: all 0.0). Test on that trial (one clust
 - rescaling f and the centres for the optimizer changed nothing.
 
 So the stopping rule works as intended; the start at 0 was the problem (a truncated pulse and a ridge pulling
-toward it). `pulse_start: onset` starts every centre at o = min(w, t_max) and centres the ridge there, so the pulse
+toward it). `pulse_start: onset` starts every centre at o = min(w, t_max / 2) and centres the ridge there, so the pulse
 lies wholly on the timeline and moving a centre changes only the timing, not the share of the pulse that counts.
+
+**Correction (2026-12-08):** the start was only part of it. On simulated ADNI data whose centres the data do determine,
+this optimizer moves them only 0.5-0.8 y (median) from either start, even with almost no ridge, and at the finished ADNI Z = 3
+settings the onset start scored worse than the start at 0 (CVIC +1878, SE 311): `../2026_12_08_pulse_recovery/NOTES.md`.
 
 ## Results
 

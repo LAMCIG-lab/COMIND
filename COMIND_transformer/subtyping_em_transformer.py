@@ -312,8 +312,11 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
     (the family contains constant forcing), and need ``w >= 5`` solver steps.
     ``pulse_start`` sets the centres' start and ridge centre ``o_0``: ``"peak"``
     (default) ``o_0 = 0``, so every pulse peaks at t = 0 and half of it lies
-    before the timeline; ``"onset"`` ``o_0 = min(w, t_max)``, so the whole pulse
-    lies on the timeline, starting from 0 at t = 0.
+    before the timeline; ``"onset"`` ``o_0 = min(w, t_max / 2)``: a pulse with
+    ``w <= t_max / 2`` starts from 0 at t = 0 and lies wholly on the timeline, a
+    wider one is centred on it (flat as ``w`` grows), so ``f_zb`` is the mean
+    forcing over ``[0, t_max]`` at every width. Centres are bounded to
+    ``[0, t_max]`` with ``"onset"`` and ``[-t_max, t_max]`` with ``"peak"``.
 
     ``gate_scope``: nodes the gate acts on, ``"connected"`` (default, as above)
     or ``"all"`` (clinical scores and other disconnected nodes too).
@@ -649,12 +652,13 @@ class SubtypingEM(BaseEstimator, TransformerMixin):
     def _pulse_offset_center(self) -> float:
         """Start and ridge centre of the pulse centres (``pulse_start``), years."""
         if getattr(self, "pulse_start", "peak") == "onset":
-            return float(min(self._gate_tau_eff(), float(self.t_max)))
+            return float(min(self._gate_tau_eff(), 0.5 * float(self.t_max)))
         return 0.0
 
     def _pulse_offset_bounds(self):
-        """Bounds of a fitted pulse centre: [-t_max, t_max] years (the ridge keeps them near 0)."""
-        return (-float(self.t_max), float(self.t_max))
+        """Bounds of a fitted pulse centre, years: [0, t_max] ("onset") or [-t_max, t_max] ("peak")."""
+        lo = 0.0 if getattr(self, "pulse_start", "peak") == "onset" else -float(self.t_max)
+        return (lo, float(self.t_max))
 
     def _pulse_param_adjust(self, cluster_f) -> int:
         """BIC count of the pulse centres: one per gated node with an active f (f_zb >= 0.01)."""

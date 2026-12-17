@@ -1,0 +1,41 @@
+# ADNI, time-localized (pulse) forcing with freed centres. Branch gated_f. Pairs with 2026_12_03_ADNI_pulse (P) and
+# 2026_12_01_ADNI_gate_params (G0, G1, A, B): same data, seed, folds. Only the centres' treatment differs from P:
+#   pulse_start onset: centres start at (and the ridge pulls to) min(w, 20), bounds [0, 40] (P: start 0, +-40);
+#   lambda_offset searched, log 1e-3 .. 1 (P: fixed 1.0).
+# One global gate_sigma per trial (log 0.01-0.95, up to ~constant forcing), as in the professor's note.
+dataset: adni
+data_csv: $COMIND_DATA/adni/yuto_obs_v2/ADNI_longitudinal_yuto_obs_harmonized.csv
+connectome: $COMIND_DATA/iit_connectivity_matrix/connectome_experiment_10_19_2026/K_82_log_knn8_row.csv
+n_subtypes: 3
+data:
+  include_cn_amyloid_pos: true
+  cn_apos_in_main_split: true
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0
+  s_upper: 3.0
+  lambda_jsd: 0.0
+  scalar_K_center: 0.25
+  gate_kind: pulse
+  gate_scope: all
+  lambda_offset: 1.0   # overridden by the search
+  pulse_start: onset
+n_init: 2
+objective: cv_lse
+cv_folds: 3
+cvic: true
+polish_f: true
+n_trials: 200
+n_startup_trials: 15
+worker_hours: 71.5
+arms:
+  # pulse, free per-region kappa on every node (as G0 / B)
+  P:
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], lambda_kappa: [1.0e-2, 1.0e4, true], lambda_scalar: [1.0e-2, 1.0e3, true], gate_sigma: [1.0e-2, 0.95, true], lambda_offset: [1.0e-3, 1.0, true]}

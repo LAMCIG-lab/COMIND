@@ -1,0 +1,43 @@
+# 2026_11_24 ADNI, W0: integrated per-subject shift on imaging (see ../2026_11_24_PPMI_subject_shift).
+# Everything else as 2026_11_04_ADNI_zsym_cvic W0 (data incl. CN A+ in the main split, seed,
+# folds, estimator, search space, lambda_jsd 0). Objective cvic. 30 trials, 10 startup.
+# References (no shift): 2026_11_04_ADNI_zsym_cvic/W0 (zsym), 2026_11_23_ADNI_clinical_weight/scale_W0
+# (+ 2026_11_19_ADNI_scale/W0/k4).
+dataset: adni
+data_csv: $COMIND_DATA/adni/yuto_obs_v2/ADNI_longitudinal_yuto_obs_harmonized.csv
+connectome: $COMIND_DATA/iit_connectivity_matrix/connectome_experiment_10_19_2026/K_82_log_knn8_row.csv
+n_subtypes: 3
+data:
+  include_cn_amyloid_pos: true
+  cn_apos_in_main_split: true
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0
+  s_upper: 3.0
+  init_scalar_k_cap: 0.02
+  lambda_jsd: 0.0
+  scalar_K_center: 0.25
+  subject_shift: 0.3
+  transform_backend: jax
+n_init: 2
+objective: cvic
+cv_folds: 3
+cvic: true
+polish_f: true
+search_space:
+  lambda_f: [1.0e-2, 1.0e6, true]
+  lambda_kappa: [1.0e-2, 1.0e4, true]
+  lambda_scalar: [1.0e-2, 1.0e3, true]
+n_trials: 30
+n_startup_trials: 10
+worker_hours: 71.5
+arms:
+  zsym_shift: {}
+  scale_shift: {estimator: {obs_model: scale}}

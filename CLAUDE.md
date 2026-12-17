@@ -51,14 +51,17 @@ a journal in `<experiment>/<arm>/k<Z>/`. Workers join a study and stop at `n_tri
 
 - Pulse (current model): `f_zb phi((t - o_zb) / w) / m(w)`, triweight phi, w = T sigma /
   (1 - sigma) with T = t_max. `gate_sigma` is an Optuna dimension (log, 0.01-0.95); centres
-  `o_zb` (`pulse_offsets_`) are fitted with f (ridge `lambda_offset`, bounds +-t_max).
+  `o_zb` (`pulse_offsets_`) are fitted with f (ridge `lambda_offset`; bounds +-t_max with
+  `pulse_start: peak`, 0 to t_max with `onset`).
 - Use `gate_scope: all` (clinical scores gated like imaging regions) and keep kappa free per
   region on every node (default kappa_mode, `lambda_kappa` searched). No kappa = 0 arms unless
   asked.
 - Pulse fits start from the ungated (dense) init. `pulse_start` sets where the centres start and
   where the `lambda_offset` ridge pulls them: `peak` (default, used by the 2026_12_03 ADNI / PPMI
-  runs) = 0, so half of each pulse lies before t = 0; `onset` = min(w, t_max), so the pulse lies
-  wholly on the timeline and g(0) = 0. Use `onset` for new runs (why: the ENIGMA-PD pulse NOTES).
+  runs) = 0, so half of each pulse lies before t = 0; `onset` = min(w, t_max / 2), so a pulse up to
+  w = t_max / 2 lies wholly on the timeline with g(0) = 0 and a wider one is centred on it. Use
+  `onset` for new runs (why: the ENIGMA-PD pulse NOTES). The gradient step moves the centres less
+  than about 1 y from their start either way (`experiments/2026_12_08_pulse_recovery/NOTES.md`).
   The sparse seed init (`n_seeds`, `seed_dose`) applies only to exp / step gates (arms A / B of
   2026_12_01).
 - Reference experiments: `experiments/2026_12_01_*_gate_params` (G0 ungated, G1, A, B) and

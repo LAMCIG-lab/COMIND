@@ -1,0 +1,44 @@
+# 2026_11_24 PPMI pooled PD + prodromal, W0: integrated per-subject shift on imaging.
+# Model: y_ijb = pred_ijb + u_i + e_ijb on the 82 imaging columns, u_i ~ N(0, tau^2) integrated
+# out (no per-subject parameter). Fit uses tau^2/sigma^2 = subject_shift; tau^2 and sigma_b^2 for
+# CVIC are re-estimated by ML on the training residuals. Branch subject_shift.
+# Everything else as 2026_11_17_PPMI_pooled_cvic W0 (data, split, folds, seed, estimator, search
+# space incl. lambda_jsd). Objective cvic (cv_lse ignores the shift). 30 trials, 10 startup.
+# References (no shift): 2026_11_17_PPMI_pooled_cvic/W0 (zsym), 2026_11_19_PPMI_pooled_cvic_scale/W0.
+#   python scripts/run_experiment.py <this file> --arm zsym_shift --smoke
+#   python scripts/submit_arms.py <this file> --n-subtypes 1 2 3 4 5 --workers ...
+dataset: ppmi_pooled
+data_csv: $COMIND_DATA/ppmi/z_score
+connectome: $COMIND_DATA/iit_connectivity_matrix/connectome_experiment_10_19_2026/K_82_log_knn8_row.csv
+n_subtypes: 3
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0
+  s_upper: 3.0
+  init_scalar_k_cap: 0.02
+  scalar_K_center: 0.25
+  subject_shift: 0.3
+  transform_backend: jax
+n_init: 2
+objective: cvic
+cv_folds: 3
+cvic: true
+polish_f: true
+search_space:
+  lambda_f: [1.0e-2, 1.0e6, true]
+  lambda_kappa: [1.0e-2, 1.0e4, true]
+  lambda_scalar: [1.0e-2, 1.0e3, true]
+  lambda_jsd: [1.0e-1, 1.0e3, true]
+n_trials: 30
+n_startup_trials: 10
+worker_hours: 71.5
+arms:
+  zsym_shift: {}
+  scale_shift: {estimator: {obs_model: scale}}
