@@ -46,7 +46,8 @@ class ExperimentConfig:
     n_subtypes: int = 3
     data: Dict[str, Any] = field(default_factory=dict)  # loader options
     estimator: Dict[str, Any] = field(default_factory=dict)  # SubtypingEM kwargs
-    n_init: int = 3  # restarts for the full fit; CV folds use restart 0 only
+    n_init: int = 3  # restarts for the full fit
+    cv_n_init: int = 1  # restarts per CV fold, in the trials and the fresh-fold rescore (1 = restart 0 only)
     clinical_weight_share: Optional[float] = None  # None = equal biomarker weights
     objective: str = "cv_lse"
     cv_folds: int = 3

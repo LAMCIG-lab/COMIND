@@ -61,7 +61,11 @@ SITES = ("ppmi", "singapore", "stanford", "oxford")
 NSD_SITE = "ppmi"
 # Sites whose file is not analysis_<site>/data_<site>_pd.csv. "ppmi" (PD only) stays for older experiments.
 SITE_FILES = {"ppmi_pd": os.path.join("analysis_ppmi", "data_ppmi_pd.csv"),
-              "ppmi_prodromal": os.path.join("analysis_ppmi", "data_ppmi_prodro.csv")}
+              "ppmi_prodromal": os.path.join("analysis_ppmi", "data_ppmi_prodro.csv"),
+              "stellenbosch": os.path.join("analysis_stellenbosch", "data_Stellenbosch_pd.csv")}
+# Columns a site's CSV does not have. No timedif_clinical: the scores are kept on their MRI visit, as for rows
+# with a missing timedif at the other sites. No session_id: cross-sectional, one session per subject.
+SITE_LACKS = {"christchurch": ("timedif_clinical",), "graz": ("timedif_clinical",), "stellenbosch": ("session_id",)}
 PPMI_SITES = ("ppmi", "ppmi_pd", "ppmi_prodromal")
 CLINICAL_TIMEDIF_MONTHS = 3.0
 CLINICAL_RANGES = {"MoCA": (0.0, 30.0), "TD_mean": (0.0, 4.0), "PIGD_mean": (0.0, 4.0)}
@@ -74,6 +78,9 @@ BASE_COLS = ["participant_id", "session_id", "time", "timedif_clinical", "fail",
              "Sex", "Age", "NSD_STAGE", "HY", "Classification", "UPDRSIII", "GENETIC"]
 OPTIONAL_COLS = ("NSD_STAGE", "GENETIC")   # PPMI only
 GENETIC_SRC = "subgroup"
+# Signed months, MRI date minus assessment date (DPMoSt curation). Singapore and Stanford have one per score and
+# only an absolute value in timedif_clinical; the other sites have timedif_clinical alone, signed.
+SCORE_GAPS = {"_gap_moca": ("timedif_moca", ["MoCA"]), "_gap_motor": ("timedif_updrs", ["TD_mean", "PIGD_mean"])}
 
 CORTICAL = ["superiorfrontal", "rostralmiddlefrontal", "caudalmiddlefrontal", "parsopercularis",
             "parstriangularis", "parsorbitalis", "lateralorbitofrontal", "medialorbitofrontal",
@@ -200,6 +207,36 @@ def emit_unpaired_clinical(df: pd.DataFrame, thresh_months: float = CLINICAL_TIM
     return out.reset_index(drop=True), int(far.sum()), int(len(clin))
 
 
+def place_clinical_by_date(df: pd.DataFrame, thresh_months: float = CLINICAL_TIMEDIF_MONTHS,
+                           schema: Schema = REGIONAL) -> tuple:
+    """As ``emit_unpaired_clinical``, but each score goes to its own assessment date, MRI time - gap.
+
+    MoCA and TD / PIGD are handled separately. An assessment matched to several MRIs is used once. A score
+    with an unknown gap stays on its MRI visit.
+    """
+    df = df.copy().reset_index(drop=True)
+    far_any, new = np.zeros(len(df), dtype=bool), []
+    for gap_col, (_, scores) in SCORE_GAPS.items():
+        gap = pd.to_numeric(df[gap_col], errors="coerce").to_numpy(dtype=float)
+        has = df[scores].notna().any(axis=1).to_numpy()
+        far = has & (np.abs(gap) > thresh_months)
+        when = (df[TIME_COL].to_numpy(dtype=float) - gap / 12.0).round(4)
+        paired = set(zip(df[ID_COL][has & (np.abs(gap) <= thresh_months)], when[has & (np.abs(gap) <= thresh_months)]))
+        clin = df.loc[far].copy()
+        clin[TIME_COL] = when[far]
+        clin = clin[[k not in paired for k in zip(clin[ID_COL], clin[TIME_COL])]]
+        clin = clin.drop_duplicates(subset=[ID_COL, TIME_COL])
+        clin[schema.imaging + [c for c in CLINICAL_COLS if c not in scores]] = np.nan
+        clin["session_id"] = clin["session_id"].astype(str) + "_clin"
+        clin["timedif_clinical"] = 0.0
+        df.loc[far, scores] = np.nan
+        far_any |= far
+        new.append(clin)
+    clin = coalesce_same_time(pd.concat(new, ignore_index=True))
+    out = coalesce_same_time(pd.concat([df, clin], ignore_index=True)) if len(clin) else df
+    return out.reset_index(drop=True), int(far_any.sum()), int(len(clin))
+
+
 def _merge_composites(d: pd.DataFrame, composite_dir: str, site: str, schema: Schema) -> pd.DataFrame:
     """Add the composite columns from ``<composite_dir>/data_<site>_z.csv`` on (participant_id, session_id)."""
     path = os.path.join(composite_dir, f"data_{site}_z.csv")
@@ -223,6 +260,11 @@ def _read_csv(path: str, site: str, state: str, schema: Schema = REGIONAL,
     d = select_state(pd.read_csv(path, low_memory=False), state).assign(SITE=site)
     if GENETIC_SRC in d.columns:
         d["GENETIC"] = d[GENETIC_SRC]
+    for col in SITE_LACKS.get(site, ()):
+        if col not in d.columns:
+            d[col] = "1" if col == "session_id" else np.nan
+    for gap_col, (src, _) in SCORE_GAPS.items():
+        d[gap_col] = d[src] if src in d.columns else d["timedif_clinical"]
     d["participant_id"] = d["participant_id"].astype(str).str.strip()
     d["session_id"] = d["session_id"].astype(str)
     if composite_dir is not None:
@@ -232,10 +274,13 @@ def _read_csv(path: str, site: str, state: str, schema: Schema = REGIONAL,
     if missing:
         raise ValueError(f"{path}: missing columns {missing[:10]}")
     d, n_img, n_clin = mask_outliers(d, schema)
-    return d.reindex(columns=["SITE"] + cols), n_img, n_clin
+    hy = pd.to_numeric(d["HY"], errors="coerce")
+    d["HY"] = hy.where(hy.between(0, 5))   # e.g. -9 = missing (metadata only, not a biomarker)
+    return d.reindex(columns=["SITE"] + cols + list(SCORE_GAPS)), n_img, n_clin
 
 
-def _clean_visits(df: pd.DataFrame, meta: Dict[str, Any], schema: Schema = REGIONAL) -> pd.DataFrame:
+def _clean_visits(df: pd.DataFrame, meta: Dict[str, Any], schema: Schema = REGIONAL,
+                  clinical_timing: str = "added") -> pd.DataFrame:
     """QC, years, dedup, clinical-only visits and sign flip (worse = positive)."""
     n0 = len(df)
     df = df[df["fail"] == False].copy()  # noqa: E712  (same test as prepare_data)
@@ -245,7 +290,10 @@ def _clean_visits(df: pd.DataFrame, meta: Dict[str, Any], schema: Schema = REGIO
     df = df.dropna(subset=schema.x_cols, how="all").reset_index(drop=True)
     meta["n_rows_dropped_qc_dup_empty"] = int(n0 - len(df))
 
-    df, n_far, n_clin_only = emit_unpaired_clinical(df, schema=schema)
+    if clinical_timing not in ("added", "by_date"):
+        raise ValueError(f"clinical_timing must be 'added' or 'by_date', got {clinical_timing!r}")
+    place = place_clinical_by_date if clinical_timing == "by_date" else emit_unpaired_clinical
+    df, n_far, n_clin_only = place(df, schema=schema)
     df = df.dropna(subset=schema.x_cols, how="all").reset_index(drop=True)
     meta["n_mri_visits_unpaired_from_clinical"] = n_far
     meta["n_clinical_only_visits_added"] = n_clin_only
@@ -258,7 +306,7 @@ def _clean_visits(df: pd.DataFrame, meta: Dict[str, Any], schema: Schema = REGIO
 
 
 def read_sites(data_dir: str, sites: Sequence[str], state: str, schema: Schema = REGIONAL,
-               composite_dir: Optional[str] = None) -> tuple:
+               composite_dir: Optional[str] = None, clinical_timing: str = "added") -> tuple:
     """Concatenated, masked, paired, sign-flipped visits of all sites, plus aggregate meta."""
     meta: Dict[str, Any] = {"sites": list(sites), "state": state, "n_imaging_cells_masked": 0,
                             "n_clinical_cells_masked": 0, "raw_rows": {}}
@@ -277,7 +325,7 @@ def read_sites(data_dir: str, sites: Sequence[str], state: str, schema: Schema =
     meta["ids_site_prefixed"] = bool((owners > 1).any())
     if meta["ids_site_prefixed"]:
         df[ID_COL] = df["SITE"] + ":" + df[ID_COL]
-    return _clean_visits(df, meta, schema), meta
+    return _clean_visits(df, meta, schema, clinical_timing), meta
 
 
 def nsd_split(df: pd.DataFrame, seed: int) -> tuple:
@@ -312,13 +360,19 @@ def nsd_stratum(val) -> Optional[str]:
     return None if n is None else ("Not NSD" if n == 0 else ("4+" if n >= 4 else str(n)))
 
 
-def ppmi_strat_split(df: pd.DataFrame, seed: int, train_subgroups: Sequence[str] = ("Hyposmia",)) -> tuple:
+def ppmi_strat_split(df: pd.DataFrame, seed: int, train_subgroups: Sequence[str] = ("Hyposmia",),
+                     extra_val_sites: Sequence[str] = ()) -> tuple:
     """PPMI (PD + prodromal) split 50 / 50, stratified on final NSD stage x subgroup; the rest train.
 
     Stratum = (last labelled NSD stage, 2a / 2b apart, 4+ merged) x ``GENETIC`` subgroup. Train only:
     PPMI subjects without an NSD label, subgroups in ``train_subgroups`` (Hyposmia is a symptom, not a
-    genetic group), strata with fewer than 2 subjects, and every non-PPMI site.
+    genetic group), strata with fewer than 2 subjects, and every non-PPMI site not in ``extra_val_sites``.
+    Every subject of ``extra_val_sites`` goes to val; the PPMI halves do not depend on it.
     """
+    extra = [str(v) for v in extra_val_sites]
+    unknown = sorted(set(extra) - set(df["SITE"]))
+    if unknown or set(extra) & set(PPMI_SITES):
+        raise ValueError(f"extra_val_sites must be loaded non-PPMI sites, got {extra}")
     ids = df[ID_COL].unique()
     ppmi = df[df["SITE"].isin(PPMI_SITES)].sort_values(TIME_COL)
     stage = {pid: nsd_stratum(v) for pid, v in
@@ -339,10 +393,10 @@ def ppmi_strat_split(df: pd.DataFrame, seed: int, train_subgroups: Sequence[str]
     if len(pool) < 2:
         raise ValueError("fewer than 2 PPMI subjects in splittable strata: no validation set")
     _, val = train_test_split(pool, test_size=0.5, stratify=[strata[p] for p in pool], random_state=seed)
-    val_set = set(val)
+    val_set = set(val) | set(df.loc[df["SITE"].isin(extra), ID_COL])
     train_ids = sorted(str(i) for i in ids if i not in val_set)
     val_ids = sorted(str(i) for i in val_set)
-    by_stratum = {s: {"total": n, "val": sum(1 for p in val_set if strata[p] == s)} for s, n in sorted(counts.items())}
+    by_stratum = {s: {"total": n, "val": sum(1 for p in val if strata[p] == s)} for s, n in sorted(counts.items())}
     n_ppmi = ppmi[ID_COL].nunique()
     info = {"split": "ppmi_strat", "strata (NSD | subgroup)": by_stratum,
             "train_only_subgroups": sorted(held),
@@ -372,13 +426,20 @@ def site_split(df: pd.DataFrame, val_sites: Sequence[str]) -> tuple:
 def load(data_csv: str, connectome: str, *, t_max: float = 40.0, seed: int = 75,
          sites: Sequence[str] = SITES, state: str = "either", split_seed: int = 75,
          missing: str = "mask", split: str = "nsd", val_sites: Sequence[str] = (NSD_SITE,),
-         train_subgroups: Sequence[str] = ("Hyposmia",),
+         train_subgroups: Sequence[str] = ("Hyposmia",), extra_val_sites: Sequence[str] = (),
          exclude_subgroups: Sequence[str] = (), biomarkers: str = "regional",
-         include_clinical: bool = True, composite_dir: Optional[str] = None) -> Dataset:
+         include_clinical: bool = True, composite_dir: Optional[str] = None,
+         clinical_timing: str = "added") -> Dataset:
     """``data_csv`` is the DPMoSt base directory holding the ``analysis_<site>/`` folders.
 
     ``exclude_subgroups``: subjects with any visit in one of these ``subgroup`` labels (e.g. Hyposmia) are
     dropped before anything else (split, clinical z reference, fit): they are in neither train nor val.
+
+    ``extra_val_sites``: with ``split="ppmi_strat"``, sites that go to val in full, next to the PPMI half.
+
+    ``clinical_timing``: where scores > 3 months from their MRI go. "by_date" = the assessment date (MRI time
+    - gap). "added" = MRI time + gap, the wrong side of the MRI; kept as the default only so that runs up to
+    2026-11-24 can be rebuilt as they were fitted.
 
     ``biomarkers="composite"``: the 14 bilateral composites (``COMPOSITE_*``) instead of the 84 regions,
     read from ``composite_dir`` (default ``<parent of data_csv>/enigma_pd_composite``, built by
@@ -396,7 +457,10 @@ def load(data_csv: str, connectome: str, *, t_max: float = 40.0, seed: int = 75,
     if sorted(k_labels) != sorted(schema.connected):
         raise ValueError(f"connectome labels must be the {len(schema.connected)} {biomarkers} imaging nodes")
 
-    df, meta = read_sites(data_csv, sites, state, schema, composite_dir if biomarkers == "composite" else None)
+    df, meta = read_sites(data_csv, sites, state, schema, composite_dir if biomarkers == "composite" else None,
+                          clinical_timing)
+    if clinical_timing != "added":
+        meta["clinical_timing"] = clinical_timing
     meta["biomarkers"] = biomarkers
     meta["include_clinical"] = bool(include_clinical)
     if exclude_subgroups:
@@ -411,13 +475,15 @@ def load(data_csv: str, connectome: str, *, t_max: float = 40.0, seed: int = 75,
     df["TD_mean__raw"] = df["TD_mean"]
     df["PIGD_mean__raw"] = df["PIGD_mean"]
 
+    if extra_val_sites and split != "ppmi_strat":
+        raise ValueError("extra_val_sites needs split='ppmi_strat'")
     if split == "nsd":
         train_ids, val_ids, split_info = nsd_split(df, split_seed)
         split_info["split"] = "nsd"
     elif split == "site":
         train_ids, val_ids, split_info = site_split(df, val_sites)
     elif split == "ppmi_strat":
-        train_ids, val_ids, split_info = ppmi_strat_split(df, split_seed, train_subgroups)
+        train_ids, val_ids, split_info = ppmi_strat_split(df, split_seed, train_subgroups, extra_val_sites)
     else:
         raise ValueError(f"split must be 'nsd', 'site' or 'ppmi_strat', got {split!r}")
     df, z_info = clinical_to_z(df, ID_COL, TIME_COL, CLINICAL_Z, train_ids)

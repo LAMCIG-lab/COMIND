@@ -63,15 +63,16 @@ COHORT = {
     "ADNI": "CN A+, MCI A+ (and A? who became demented), AD A+ / A?; at least 2 MRI visits. "
             "CN A+ are in the main train / val split.",
     "PPMI": "PD only. Train = subjects with >= 2 MRI visits; val = exactly 1 MRI (cross-sectional imaging).",
-    "ENIGMAPD": "PD, 4 sites (PPMI, Singapore, Stanford, Oxford); imaging-only and clinical-only visits allowed. "
+    "ENIGMAPD": "PD (ENIGMA-PD sites); imaging-only and clinical-only visits allowed. "
                 + ("Val = every subject of " + " / ".join(CFG.get("data", {}).get("val_sites", ["ppmi"]))
                    + "; train = the other sites."
                    if CFG.get("data", {}).get("split") == "site" else
                    "Sites: " + ", ".join(CFG.get("data", {}).get("sites", [])) + ". PPMI PD + PPMI prodromal are "
                    "split 50/50 into train / val, stratified on final NSD stage x subgroup (2a and 2b apart); "
                    + " / ".join(CFG.get("data", {}).get("train_subgroups", ["Hyposmia"])) + ", subjects without an "
-                   "NSD label and strata of < 2 subjects all go to training. Val = the other half of PPMI; train "
-                   "= that half plus Oxford, Singapore and Stanford."
+                   "NSD label and strata of < 2 subjects all go to training. Val = one half of PPMI"
+                   + "".join(f" + all of {s}" for s in CFG.get("data", {}).get("extra_val_sites", []))
+                   + "; train = the other half plus every other site."
                    if CFG.get("data", {}).get("split") == "ppmi_strat" else
                    "Val = a half of the PPMI subjects with an NSD label (Not NSD included), stratified by NSD stage; "
                    "train = everyone else (other sites and PPMI without an NSD label)."),
@@ -239,7 +240,7 @@ clin_idx = t.data.groups["clinical"]
 row = trials.loc[TRIAL]
 print(f"Z={Z} trial {TRIAL}: CVIC ({'search folds, live' if LIVE else 'fresh folds'})={cvic.get(Z, float('nan')):.1f}  cv_lse={row.cv_lse:.4f}  "
       f"val_lse={row.val_lse:.4f}")
-print("penalties:", {k: f"{row[k]:.3g}" for k in ("lambda_f", "lambda_kappa", "lambda_scalar")})
+print("penalties:", {k: f"{row[k]:.3g}" for k in ("lambda_f", "lambda_kappa", "lambda_scalar", "scalar_K_center") if k in row})
 print(f"train n={int((subjects.split == 'train').sum())}, val n={int((subjects.split == 'val').sum())}, "
       f"{len(names)} biomarkers")
 ''')
@@ -1236,7 +1237,7 @@ if DS == "ENIGMAPD" and "ppmi_prodromal" in CFG.get("data", {}).get("sites", [])
     md("## PPMI prodromal inside the model\n\n"
        "Here PPMI prodromal is a fitted site: PPMI PD and prodromal are split 50/50 (stratified on NSD x subgroup; "
        "Hyposmia, unlabelled subjects and singleton strata in training). So prodromal subjects appear in both train "
-       "and val. Cohorts below: other sites (Oxford, Singapore, Stanford; all train), PPMI PD and PPMI prodromal, "
+       "and val. Cohorts below: other sites (non-PPMI), PPMI PD and PPMI prodromal, "
        "each by split. Chi-squared compares the subtype mix of prodromal vs PPMI PD.")
     code('''
 from scipy.stats import mannwhitneyu
@@ -1275,7 +1276,9 @@ SUBJ = t.subjects[["id", "split", "beta", "subtype"]].copy()
 SUBJ["site"] = [site_of.get((sp, i)) for sp, i in zip(SUBJ.split, SUBJ.id)]
 SUBJ["cohort"] = SUBJ.site.map({"ppmi_pd": "PPMI PD", "ppmi_prodromal": "PPMI prodromal"}).fillna("Other sites")
 SUBJ["cohort_split"] = SUBJ.cohort + " (" + SUBJ.split + ")"
-COH_ORDER = ["Other sites (train)", "PPMI PD (train)", "PPMI PD (val)", "PPMI prodromal (train)", "PPMI prodromal (val)"]
+COH_ORDER = ["Other sites (train)", "Other sites (val)", "PPMI PD (train)", "PPMI PD (val)", "PPMI prodromal (train)",
+             "PPMI prodromal (val)"]
+COH_ORDER = [c for c in COH_ORDER if c in set(SUBJ.cohort_split)]
 ct = pd.crosstab(SUBJ.cohort_split, SUBJ.subtype.map(lambda k: f"subtype {k + 1}")).reindex(
     index=COH_ORDER, columns=sub_names, fill_value=0)
 fig, axes = plt.subplots(1, 2, figsize=(13, 3.6))
@@ -1293,7 +1296,7 @@ for name, d in (("train + val", ppmi), ("val only", ppmi[ppmi.split == "val"]), 
        "disease stage rather than scanner), for train + val and for val alone.")
     code('''
 groups = [("All PD (other sites + PPMI PD)", SUBJ[SUBJ.cohort != "PPMI prodromal"], "0.4"),
-          ("Other sites (Oxford, Singapore, Stanford)", SUBJ[SUBJ.cohort == "Other sites"], "C0"),
+          ("Other sites (non-PPMI)", SUBJ[SUBJ.cohort == "Other sites"], "C0"),
           ("PPMI PD", SUBJ[SUBJ.cohort == "PPMI PD"], "C1"),
           ("PPMI prodromal", SUBJ[SUBJ.cohort == "PPMI prodromal"], "C2")]
 bins = np.linspace(0, float(est.t_max), 41)

@@ -65,9 +65,22 @@ class Trial:
     subjects: pd.DataFrame
 
 
+def _data_override(study_dir: str) -> Dict[str, str]:
+    """``<experiment>/data_override.json``, e.g. {"data_csv": ...}: where the data a study was fitted on is now.
+
+    For a source file that changed after the fit. The manifest stays as written, and the subject ID check in
+    ``load_trial`` still applies.
+    """
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(study_dir))), "data_override.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path) as f:
+        return {"data_csv": json.load(f)["data_csv"]}
+
+
 def load_trial(study_dir: str, number: int) -> Trial:
     with open(os.path.join(study_dir, "manifest.json")) as f:
-        resolved = json.load(f)["resolved_config"]
+        resolved = {**json.load(f)["resolved_config"], **_data_override(study_dir)}
     path = os.path.join(study_dir, "trials", f"{int(number):04d}.npz")
     est = SubtypingEM.load(path)
     with np.load(path) as d:
@@ -76,7 +89,8 @@ def load_trial(study_dir: str, number: int) -> Trial:
     train_ids = [str(p["id"]) for p in data.x_train]
     val_ids = [str(p["id"]) for p in data.x_val]
     if train_ids != npz["train_ids"].tolist() or val_ids != npz["val_ids"].tolist():
-        raise ValueError(f"{path}: rebuilt dataset does not match the trial's subject IDs")
+        raise ValueError(f"{path}: rebuilt dataset does not match the trial's subject IDs; did the files in "
+                         f"{resolved['data_csv']} change since the fit? (see _data_override)")
     sets = {
         "train": (data.x_train, est.final_beta_, est.final_assignments),
         "val": (data.x_val, npz["val_beta"], npz["val_subtype"]),
