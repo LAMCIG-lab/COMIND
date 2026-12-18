@@ -258,3 +258,46 @@ def test_composite_biomarkers(tmp_path, clin):
         assert np.isclose(x0[j], sign * row[c]), c
     if not clin:   # no clinical-only visits survive
         assert all(np.isfinite(np.asarray(q["X_obs"], float)).any(axis=1).all() for q in d.x_train + d.x_val)
+
+
+def test_extra_val_sites_and_sites_lacking_columns(tmp_path):
+    """Christchurch / Graz (no timedif) train, Stellenbosch (no session_id) val; the PPMI halves do not move."""
+    _ppmi_strat_fixture(tmp_path)
+    rng = np.random.default_rng(2)
+    for site, fname, drop in (("christchurch", "christchurch", "timedif_clinical"), ("graz", "graz", "timedif_clinical"),
+                              ("stellenbosch", "Stellenbosch", "session_id")):
+        os.makedirs(tmp_path / f"analysis_{site}")
+        d = _site_frame(site, rng).drop(columns=drop)
+        if site == "graz":
+            d.loc[0, "HY"] = -9
+        d.to_csv(tmp_path / f"analysis_{site}" / f"data_{fname}_pd.csv", index=False)
+    old = E.load(str(tmp_path), str(tmp_path / "K.csv"), split="ppmi_strat", sites=STRAT_SITES)
+    kw = dict(split="ppmi_strat", sites=STRAT_SITES + ("christchurch", "graz", "stellenbosch"))
+    d = E.load(str(tmp_path), str(tmp_path / "K.csv"), extra_val_sites=("stellenbosch",), **kw)
+    by = d.info["subjects_by_site"]
+    assert by["christchurch/train"] == by["graz/train"] == by["stellenbosch/val"] == 12
+    assert "stellenbosch/train" not in by and "graz/val" not in by
+    ppmi_val = {p["id"] for p in d.x_val if p["SITE"][0] != "stellenbosch"}
+    assert ppmi_val == {p["id"] for p in old.x_val}
+    graz = [p for p in d.x_train if p["SITE"][0] == "graz"]
+    assert all(np.nanmin(np.asarray(p["HY"], float)) >= 0 for p in graz if np.isfinite(np.asarray(p["HY"], float)).any())
+    with pytest.raises(ValueError):
+        E.load(str(tmp_path), str(tmp_path / "K.csv"), extra_val_sites=("ppmi_pd",), **kw)
+
+
+def test_clinical_timing_by_date():
+    """gap = MRI - assessment: before the MRI if positive; MoCA and motor apart; a shared assessment counts once."""
+    base = {"session_id": "1", "timedif_clinical": 0.0, **{c: 1.0 for c in E.IMAGING}}
+    rows = [dict(base, subj_id="a", time=2.0, MoCA=20.0, TD_mean=1.0, PIGD_mean=1.0, _gap_moca=12.0, _gap_motor=-6.0),
+            dict(base, subj_id="b", time=0.0, MoCA=25.0, TD_mean=.5, PIGD_mean=.5, _gap_moca=-12.0, _gap_motor=-12.0),
+            dict(base, subj_id="b", time=1.0, MoCA=25.0, TD_mean=.5, PIGD_mean=.5, _gap_moca=0.0, _gap_motor=0.0),
+            dict(base, subj_id="c", time=0.0, MoCA=22.0, TD_mean=.1, PIGD_mean=.1, _gap_moca=np.nan, _gap_motor=np.nan)]
+    out, n_far, n_new = E.place_clinical_by_date(pd.DataFrame(rows))
+    a = out[out.subj_id == "a"].set_index("time").sort_index()
+    assert list(a.index) == [1.0, 2.0, 2.5]
+    assert a.MoCA[1.0] == 20.0 and np.isnan(a.TD_mean[1.0]) and a.TD_mean[2.5] == 1.0 and np.isnan(a.MoCA[2.5])
+    assert np.isnan(a.MoCA[2.0]) and a[E.IMAGING[0]].notna().tolist() == [False, True, False]
+    b = out[out.subj_id == "b"]
+    assert len(b) == 2 and b.MoCA.notna().sum() == 1
+    assert out[out.subj_id == "c"].MoCA.tolist() == [22.0]
+    assert (n_far, n_new) == (2, 2)

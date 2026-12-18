@@ -4,7 +4,7 @@ Re-score each Z's chosen trial on fresh CV folds before the Tukey test.
 A study's best trial is the lowest CVIC out of ~60 trials scored on the same
 folds, so its CVIC is optimistic. Refitting that trial's parameters on a new
 split (seed ``cfg.seed + SEED_OFFSET``, same number of folds, same settings as
-the in-trial CV: restart 0 only) gives held-out log densities the selection
+the in-trial CV, ``cv_n_init`` restarts) gives held-out log densities the selection
 never saw. One fold per call, so each runs as its own cluster job:
 
     <arm>/k<Z>/rescore/fold<F>.npz   trial, test indices, held-out log density, IDs
@@ -42,7 +42,7 @@ def rescore_fold(study_dir: str, fold: int, by: Optional[str] = "cv_cvic") -> st
     seed = cfg.seed + SEED_OFFSET
     splits = cv_splits(data, cfg.cv_folds, seed)
     train, test = splits[int(fold)]
-    est = clone(build_estimator(cfg, data)).set_params(n_init=1, **trial.params)
+    est = clone(build_estimator(cfg, data)).set_params(n_init=cfg.cv_n_init, **trial.params)
     est.fit([data.x_train[i] for i in train])
     loglik = est.subject_loglik_cvic([data.x_train[i] for i in test])
 

@@ -140,7 +140,7 @@ def make_objective(cfg: ExperimentConfig, data: Dataset, base: SubtypingEM, tria
             # Same seed and same x_train for every Z, so every Z study sees the same folds,
             # which the ordered Tukey test (scripts/select_z.py) needs.
             splits = cv_splits(data, cfg.cv_folds, cfg.seed)
-            cv = cross_validate(clone(est).set_params(n_init=1), data.x_train, cv=splits,
+            cv = cross_validate(clone(est).set_params(n_init=cfg.cv_n_init), data.x_train, cv=splits,
                                 scoring=scorer, error_score="raise", return_estimator=cvic)
             for key, folds in cv.items():
                 if key.startswith("test_"):
