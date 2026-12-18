@@ -1,0 +1,45 @@
+# 2026_12_07_ENIGMAPD_zsym_cvic_s1to4_8sites_Kcenter with a narrower search and more starts, K = 1-5 on one frozen dataset.
+# Ranges come from the Dec 7 top trials (K = 3-5). scalar_K_center fixed at 0.25 (as on Nov 19). 80 trials (was 200).
+# On LONI: bash launch.sh
+dataset: enigma_pd
+data_csv: $COMIND_DATA/enigma_pd_frozen_2026_12_08   # DPMoSt base directory with analysis_<site>/data_<site>_pd.csv
+connectome: $COMIND_DATA/connectomes/K_82_log_knn8_row.csv
+n_subtypes: 3
+data:
+  sites: [ppmi_pd, ppmi_prodromal, singapore, stanford, oxford, christchurch, graz, stellenbosch]
+  missing: mask
+  state: either      # TD / PIGD / UPDRS-III: OFF, else ON
+  clinical_timing: by_date   # scores > 3 months from the MRI go to their real date (MRI - gap); Nov 19 had MRI + gap
+  split: ppmi_strat  # PPMI PD + prodromal 50 / 50 on NSD x subgroup; see enigma_pd.ppmi_strat_split
+  extra_val_sites: [stellenbosch]   # all of it in val, next to the PPMI half
+  train_subgroups: []
+  exclude_subgroups: [Hyposmia]   # dropped entirely (not a genetic group)
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 100
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0   # s bounds [1, 4]
+  s_upper: 4.0
+  init_scalar_k_cap: 0.02
+  lambda_jsd: 0.0
+  scalar_K_center: 0.25
+n_init: 4
+cv_n_init: 2   # starts per CV fold, also in the fresh-fold rescore (was 1)
+objective: cv_lse
+cv_folds: 3
+cvic: true
+polish_f: true
+search_space:
+  lambda_f: [1.0, 1.0e3, true]
+  lambda_kappa: [1.0, 1.0e4, true]
+  lambda_scalar: [1.0, 300.0, true]
+n_trials: 80
+n_startup_trials: 15
+worker_hours: 23.5   # below h_rt=24:00:00 in scripts/submit.sge
+arms:
+  W0: {}
