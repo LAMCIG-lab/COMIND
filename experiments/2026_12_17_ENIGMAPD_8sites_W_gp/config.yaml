@@ -1,0 +1,52 @@
+# ENIGMA-PD, 8 sites: arm WNJ of 2026_12_15_ADNI_W_gp, searched with Optuna's Gaussian process sampler.
+# = ../2026_12_17_ENIGMAPD_W_gp (run guide: its NOTES.md) with the data of the 8-site LONI runs
+#   (2026_12_08_ENIGMAPD_zsym_cvic_s1to4_8sites_narrow, 2026_12_12_..._8sites_jsd): frozen 12-08 files, 8 sites,
+#   Stellenbosch in val, clinical scores on their own dates. Model, search and estimator settings: as the 5-site guide.
+#   WNJ = pulse forcing, lambda_kappa 1 and lambda_offset 0.01 fixed, lambda_scalar 100 around scalar_K 0.25 (keeps the
+#         network in), lambda_jsd searched (stage-distribution penalty)
+dataset: enigma_pd
+data_csv: $COMIND_DATA/enigma_pd_frozen_2026_12_08   # read-only copy, SHA256SUMS inside; Oxford = rebuilt original file
+connectome: $COMIND_DATA/connectomes/K_82_log_knn8_row.csv
+n_subtypes: 3
+data:
+  sites: [ppmi_pd, ppmi_prodromal, singapore, stanford, oxford, christchurch, graz, stellenbosch]
+  missing: mask
+  state: either      # TD / PIGD / UPDRS-III: OFF, else ON
+  clinical_timing: by_date   # scores > 3 months from the MRI go to their own date (MRI - gap)
+  split: ppmi_strat  # PPMI PD + prodromal 50 / 50 on NSD x subgroup
+  extra_val_sites: [stellenbosch]   # all of it in val, next to the PPMI half
+  train_subgroups: []
+  exclude_subgroups: [Hyposmia]
+estimator:
+  obs_model: zsym
+  step: 0.05
+  inner_ftol: 1.0e-7
+  max_iter: 80
+  min_iter: 25
+  stop_rel_tol: 1.0e-4
+  stop_patience: 5
+  fit_s: true
+  s_lower_value: 1.0
+  s_upper: 4.0         # ADNI used 3
+  lambda_jsd: 0.0
+  scalar_K_center: 0.25
+  gate_kind: pulse
+  gate_scope: all
+  pulse_start: width   # every centre starts at, and is pulled to, its own half-width: the pulse starts at t = 0
+  pulse_shape: fixed
+  lambda_kappa: 1.0
+  lambda_offset: 0.01
+n_init: 2
+objective: cv_lse
+cv_folds: 3
+cvic: true
+polish_f: true
+n_trials: 100
+n_startup_trials: 15
+sampler: gp            # needs torch; "tpe" is the fallback
+loss_cap: 1.0          # NOTES.md: largest "95% below" of the wide 8-site W0 search (0.873) and the 5-site pulse search (0.957), rounded up
+worker_hours: 23.5     # below h_rt=24:00:00 in scripts/submit.sge
+arms:
+  WNJ:
+    estimator: {lambda_scalar: 100.0}
+    search_space: {lambda_f: [1.0e-2, 1.0e6, true], gate_sigma: [1.0e-2, 0.95, true], lambda_jsd: [1.0e-1, 1.0e3, true]}
